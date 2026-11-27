@@ -118,3 +118,70 @@ def test_old_github_app_account_asks_for_reconnect_and_reconnecting_saves_its_re
     account = client.get('/api/accounts').json()['accounts'][0]
     assert account['needsReconnect'] is False and account['data']['repos'] == ['acme/shop']
     assert len(client.get('/api/accounts').json()['accounts']) == 1
+
+
+def _app_project(client, monkeypatch, permission_route):
+    """A GitHub App account confirmed for acme/shop at install time, and a project on it ready to deploy."""
+    from cloudhop import providers
+    async def token(_env, _installation):
+        return 'installation-token'
+    monkeypatch.setattr(providers, 'installation_token', token)
+    assert client.post('/api/auth/login', json={'token': 'test-admin-token'}, headers=ORIGIN).status_code == 200
+    db.run("UPDATE users SET github_id = 7, login = 'octo' WHERE id = ?", auth.LOCAL_ADMIN)
+    db.run("INSERT INTO accounts (id, user_id, kind, label, data, created_at) VALUES ('a1', ?, 'github_app', 'acme', ?, 1)",
+           auth.LOCAL_ADMIN, json.dumps({'installationId': '42', 'owner': 'acme', 'repos': ['acme/shop']}))
+    db.run("""INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, clouds, pr_url, created_at)
+              VALUES ('p1', ?, 'github', 'acme/shop', 'a1', 'h', 'cloud', ?, 'https://github.com/acme/shop/pull/1', 1)""",
+           auth.LOCAL_ADMIN, json.dumps({'aws': {'region': 'us-east-1'}}))
+    routes = {
+        'GET api.github.com/repos/acme/shop/collaborators/octo/permission': permission_route,
+        'GET api.github.com/repos/acme/shop/actions/workflows/cloudhop.yml/runs': {'workflow_runs': []},
+        'POST api.github.com/repos/acme/shop/actions/workflows/cloudhop.yml/dispatches': '',
+        'GET api.github.com/repos/acme/shop': {'default_branch': 'main', 'full_name': 'acme/shop'},
+    }
+    return routes
+
+
+def test_github_app_access_is_rechecked_so_people_removed_from_a_repo_lose_it(client, fake_hosts, monkeypatch):
+    from cloudhop import main
+    main._repo_access.clear()
+    # GitHub now says this person may only read the repo: an org removed their write access after the install.
+    routes = _app_project(client, monkeypatch, {'permission': 'read', 'user': {'id': 7, 'login': 'octo'}})
+    hosts = fake_hosts(routes)
+    deploy = {'action': 'deploy', 'cloud': 'aws', 'approved': True}
+    refused = client.post('/api/projects/p1/run', json=deploy, headers=ORIGIN)
+    assert refused.status_code == 403, refused.text
+    assert not any('dispatches' in call['url'] for call in hosts.calls), 'the installation token was used on a repo the person lost'
+
+    # Someone else now holds the login: a permission that belongs to another GitHub user does not count.
+    main._repo_access.clear()
+    hosts = fake_hosts({**routes, 'GET api.github.com/repos/acme/shop/collaborators/octo/permission': {'permission': 'admin', 'user': {'id': 99, 'login': 'octo'}}})
+    assert client.post('/api/projects/p1/run', json=deploy, headers=ORIGIN).status_code == 403
+
+    # Not a collaborator at all.
+    main._repo_access.clear()
+    fake_hosts({**routes, 'GET api.github.com/repos/acme/shop/collaborators/octo/permission': httpx.Response(404, json={'message': 'Not Found'})})
+    assert client.post('/api/projects/p1/run', json=deploy, headers=ORIGIN).status_code == 403
+
+    # Still a writer: the action goes ahead.
+    main._repo_access.clear()
+    hosts = fake_hosts({**routes, 'GET api.github.com/repos/acme/shop/collaborators/octo/permission': {'permission': 'write', 'user': {'id': 7, 'login': 'octo'}}})
+    assert client.post('/api/projects/p1/run', json=deploy, headers=ORIGIN).status_code == 202
+    assert any('dispatches' in call['url'] for call in hosts.calls)
+
+
+def test_analyze_never_reads_private_repos_with_the_servers_token(client, fake_hosts, monkeypatch):
+    from cloudhop import main
+    monkeypatch.setitem(main.env, 'GITHUB_TOKEN', 'server-token')
+    assert client.post('/api/auth/login', json={'token': 'test-admin-token'}, headers=ORIGIN).status_code == 200
+    manifest = {
+        'GET api.github.com/repos/acme/secret/git/trees/HEAD': {'tree': [{'path': 'package.json', 'type': 'blob', 'size': 40}], 'truncated': False},
+        'GET raw.githubusercontent.com/acme/secret/HEAD/package.json': '{"dependencies":{"express":"4","pg":"8"}}',
+    }
+    hosts = fake_hosts({'GET api.github.com/repos/acme/secret': {'private': True, 'visibility': 'private'}, **manifest})
+    refused = client.post('/api/analyze', json={'repo': 'acme/secret'}, headers=ORIGIN)
+    assert refused.status_code == 404
+    assert not any('git/trees' in call['url'] or 'raw.githubusercontent' in call['url'] for call in hosts.calls), 'a private repo was read'
+
+    hosts = fake_hosts({**manifest, 'GET api.github.com/repos/acme/secret': {'private': False, 'visibility': 'public'}})
+    assert client.post('/api/analyze', json={'repo': 'acme/secret'}, headers=ORIGIN).status_code == 200
