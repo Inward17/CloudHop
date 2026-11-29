@@ -44,6 +44,8 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 DAY = 24 * 3600 * 1000
 ACTIONS = {'verify', 'plan', 'deploy', 'switch', 'rollback', 'destroy', 'report'}
 # Reports that move the active-cloud pointer, and the approved action each must belong to.
+# Reports older than this are deleted by the background job.
+REPORT_DAYS = 365
 STATE_EVENTS = {'deployed': 'deploy', 'switched': 'switch', 'switch_failed': 'switch', 'rolled_back': 'rollback', 'destroyed': 'destroy'}
 # A new run takes a moment to appear in the code host's run list. Within this window the reservation alone blocks a second start.
 RESERVE_MS = 120_000
@@ -223,7 +225,7 @@ async def scheduled(when_ms=None):
         if isinstance(result, Exception):
             log.warning('scheduled job: %s', result)
     db.run('DELETE FROM checks WHERE at < ?', now_ms() - 7 * DAY)
-    db.run('DELETE FROM reports WHERE at < ?', now_ms() - 365 * DAY)
+    db.run('DELETE FROM reports WHERE at < ?', now_ms() - REPORT_DAYS * DAY)
     db.run('DELETE FROM sessions WHERE expires_at < ?', now_ms())
 
 
@@ -340,9 +342,11 @@ async def receive_report(request: Request):
                json.dumps({'event': 'report_ignored', 'reported': body['event'], 'cloud': body['cloud'], 'reason': reason}))
         return {'ok': True, 'applied': False, 'reason': reason}
     following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
+    servers = next_servers(billed_servers(row), body)
     db.batch([
         ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw)),
-        ('UPDATE projects SET active = ?, previous = ?, url = ? WHERE id = ?', (following['active'], following['previous'], following['url'], row['id'])),
+        ('UPDATE projects SET active = ?, previous = ?, url = ?, servers = ? WHERE id = ?',
+         (following['active'], following['previous'], following['url'], json.dumps(servers), row['id'])),
     ])
     return {'ok': True, 'applied': True}
 
@@ -768,7 +772,8 @@ async def create_project(request: Request, session=Session):
     project_id = str(uuid.uuid4())
     report_token = random_token()
     kind = 'platform' if body.get('kind') == 'platform' else 'cloud'
-    db.run('INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    # A new project has no servers yet; reports add them as they are applied.
+    db.run("INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at, servers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]')",
            project_id, user_id, provider, name, account['id'], sha256(report_token), kind, now_ms())
     # Shown once. Only its hash is stored.
     return {'id': project_id, 'repo': name, 'reportToken': report_token}
@@ -956,9 +961,12 @@ async def run_action(project_id: str, request: Request, session=Session):
     except Exception:
         db.run("UPDATE runs SET status = 'failed' WHERE id = ?", request_id)
         raise
-    # Audit trail: who approved what, shown in the project's history.
-    db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'requested',
-           json.dumps({'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}))
+    # Audit trail: who approved what, shown in the project's history. The same write counts the server the run may create.
+    requested = {'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}
+    db.batch([
+        ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), 'requested', json.dumps(requested))),
+        ('UPDATE projects SET servers = ? WHERE id = ?', (json.dumps(next_servers(billed_servers(row), requested)), row['id'])),
+    ])
     return {'started': True, 'requestId': request_id}
 
 
@@ -966,7 +974,7 @@ async def run_action(project_id: str, request: Request, session=Session):
 async def command(project_id: str, request: Request, session=Session):
     body = await read_json(request)
     row = get_row('projects', project_id, session['user']['id'])
-    project = public_project(row)
+    project = {**public_project(row), 'servers': billed_servers(row)}
     text = str(body.get('text') or '').strip()[:2000]
     llm = user_llm(session['user']['id'])
     if not (llm or agent.enabled()) or not text:
@@ -979,6 +987,43 @@ async def command(project_id: str, request: Request, session=Session):
     except agent.AgentError:
         # Keyword rules still handle the common commands.
         return proposal_for(text, project)
+
+
+# Events that change which servers exist: the approval ('requested') and the pipeline's reports.
+SERVER_EVENTS = ('requested', *STATE_EVENTS)
+
+
+def next_servers(servers, event):
+    """The billed servers after one event. A run can create its server and then fail without reporting, so an approved
+    deploy or switch counts its target at once ('requested'); the estimate can then run high after a failed run, never
+    low. Reports add what they name (a switch keeps the old server as standby), and a destroy removes its cloud."""
+    if servers is None:
+        return None
+    servers = set(servers)
+    if event['event'] == 'requested':
+        if event.get('action') in ('deploy', 'switch'):
+            servers.add(event.get('cloud'))
+    elif event['event'] == 'destroyed':
+        servers.discard(event.get('cloud'))
+    elif event['event'] != 'switch_failed':  # A failed switch's target was counted when it was approved.
+        servers.update(cloud for cloud in (event.get('cloud'), event.get('from')) if cloud in CLOUDS)
+    return sorted(cloud for cloud in servers if cloud in CLOUDS)
+
+
+def billed_servers(row):
+    """Clouds where this project still has a server, kept on the project as each report is applied, so deleting old
+    reports cannot lose one. After two switches three can be billed, which active/previous alone would miss. A project
+    saved before this was kept gets it from its reports once; if those may already be trimmed (older than the
+    retention), it is unknown (None)."""
+    if row.get('servers') is not None:
+        return json.loads(row['servers'])
+    if row['created_at'] < now_ms() - REPORT_DAYS * DAY:
+        return None
+    servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud})
+    for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(SERVER_EVENTS))}) ORDER BY at, id",
+                         row['id'], *SERVER_EVENTS):
+        servers = next_servers(servers, {**json.loads(report['data']), 'event': report['event']})
+    return servers
 
 
 def llm_accounts(user_id):
@@ -1731,13 +1776,15 @@ async def tool_get_activity(user, project_id='', limit='30'):
 async def tool_propose_action(user, project_id, request):
     """Turns a request into the same proposal the dashboard shows. Nothing runs: the link opens it for approval."""
     row = mcp_project(user, project_id)
-    proposal = proposal_for(request, public_project(row))
+    # Same inputs as the dashboard's command route, so the cost estimate counts every billed server.
+    proposal = proposal_for(request, {**public_project(row), 'servers': billed_servers(row)})
     if proposal.get('reply'):
         return {'proposed': False, 'reply': proposal['reply']}
     # The link carries the short command this proposal stands for ("switch to gcp"), not the request, which can be long
     # or mention the action anywhere: the dashboard rebuilds exactly this proposal from it.
     command = agent.PHRASES[proposal['action']].format(proposal['cloud'])
     return {'proposed': True, 'summary': proposal['summary'], 'action': proposal['action'], 'cloud': proposal['cloud'], 'warnings': proposal.get('warnings') or [],
+            'costChange': proposal.get('costChange'),
             'approve': dashboard_link(f"p/{row['id']}?ask={quote(command)}"),
             'note': 'Not started. The user approves it in the Cloudhop dashboard by opening the approve link.'}
 

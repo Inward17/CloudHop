@@ -42,7 +42,10 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (id TEXT PRIMARY KEY, user_id TEXT NOT NUL
 CREATE INDEX IF NOT EXISTS mcp_tokens_by_user ON mcp_tokens (user_id);
 """
 # Columns added after the first release. SQLite cannot add them in CREATE TABLE IF NOT EXISTS, so add when missing.
-COLUMNS = {'projects': [('kind', "TEXT NOT NULL DEFAULT 'cloud'"), ('hosting', "TEXT NOT NULL DEFAULT '{}'"), ('health_path', "TEXT NOT NULL DEFAULT '/'")]}
+COLUMNS = {'projects': [('kind', "TEXT NOT NULL DEFAULT 'cloud'"), ('hosting', "TEXT NOT NULL DEFAULT '{}'"), ('health_path', "TEXT NOT NULL DEFAULT '/'"),
+                         # Clouds still billed for this project, as JSON: a list, or null when unknown. NULL (never set) is
+                         # worked out once from the reports; see main.billed_servers.
+                         ('servers', 'TEXT')]}
 
 _conn = None
 _lock = threading.RLock()
