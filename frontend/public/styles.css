@@ -545,6 +545,11 @@ button[aria-busy="true"] > .icon, button[aria-busy="true"] > svg { display: none
 .cost-line .tone-ok { color: var(--ok); }
 .cost-line .tone-warn { color: var(--warn); }
 
+/* AI assistants (MCP) card. */
+.mcp-new { align-items: flex-end; }
+.copy-row { gap: 8px; align-items: flex-start; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.copy-row code { font-size: 12.5px; word-break: break-all; white-space: pre-wrap; }
+
 /* Motion: short and small, so the app feels responsive without drawing attention. All of it stops with reduced motion. */
 :root { --ease-out: cubic-bezier(.2, .7, .2, 1); }
 
