@@ -44,6 +44,8 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 DAY = 24 * 3600 * 1000
 ACTIONS = {'verify', 'plan', 'deploy', 'switch', 'rollback', 'destroy', 'report'}
 # Reports that move the active-cloud pointer, and the approved action each must belong to.
+# Reports older than this are deleted by the background job.
+REPORT_DAYS = 365
 STATE_EVENTS = {'deployed': 'deploy', 'switched': 'switch', 'switch_failed': 'switch', 'rolled_back': 'rollback', 'destroyed': 'destroy'}
 # A new run takes a moment to appear in the code host's run list. Within this window the reservation alone blocks a second start.
 RESERVE_MS = 120_000
@@ -223,7 +225,7 @@ async def scheduled(when_ms=None):
         if isinstance(result, Exception):
             log.warning('scheduled job: %s', result)
     db.run('DELETE FROM checks WHERE at < ?', now_ms() - 7 * DAY)
-    db.run('DELETE FROM reports WHERE at < ?', now_ms() - 365 * DAY)
+    db.run('DELETE FROM reports WHERE at < ?', now_ms() - REPORT_DAYS * DAY)
     db.run('DELETE FROM sessions WHERE expires_at < ?', now_ms())
 
 
@@ -340,9 +342,11 @@ async def receive_report(request: Request):
                json.dumps({'event': 'report_ignored', 'reported': body['event'], 'cloud': body['cloud'], 'reason': reason}))
         return {'ok': True, 'applied': False, 'reason': reason}
     following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
+    servers = next_servers(billed_servers(row), body)
     db.batch([
         ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw)),
-        ('UPDATE projects SET active = ?, previous = ?, url = ? WHERE id = ?', (following['active'], following['previous'], following['url'], row['id'])),
+        ('UPDATE projects SET active = ?, previous = ?, url = ?, servers = ? WHERE id = ?',
+         (following['active'], following['previous'], following['url'], json.dumps(servers), row['id'])),
     ])
     return {'ok': True, 'applied': True}
 
@@ -745,7 +749,8 @@ async def create_project(request: Request, session=Session):
     project_id = str(uuid.uuid4())
     report_token = random_token()
     kind = 'platform' if body.get('kind') == 'platform' else 'cloud'
-    db.run('INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    # A new project has no servers yet; reports add them as they are applied.
+    db.run("INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at, servers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]')",
            project_id, user_id, provider, name, account['id'], sha256(report_token), kind, now_ms())
     # Shown once. Only its hash is stored.
     return {'id': project_id, 'repo': name, 'reportToken': report_token}
@@ -957,22 +962,34 @@ async def command(project_id: str, request: Request, session=Session):
         return proposal_for(text, project)
 
 
+def next_servers(servers, report):
+    """The billed servers after one applied report. Deploys, switches and rollbacks add a server (a switch keeps the
+    old one as standby), a destroy removes one. A failed switch may have left a server no report names, so from then
+    on the list is unknown (None) and no cost estimate is shown."""
+    if servers is None or report['event'] == 'switch_failed':
+        return None
+    servers = set(servers)
+    if report['event'] == 'destroyed':
+        servers.discard(report.get('cloud'))
+    else:
+        servers.update(cloud for cloud in (report.get('cloud'), report.get('from')) if cloud in CLOUDS)
+    return sorted(servers)
+
+
 def billed_servers(row):
-    """Clouds where this project still has a server, from its applied pipeline reports: deploys, switches and rollbacks
-    add one, a destroy removes it. A switch keeps the old server as standby, so after two switches three can be billed,
-    which the active/previous pair alone would miss. None when a failed switch may have left a server the reports do
-    not name, so the cost estimate is left out instead of being wrong."""
-    servers = {cloud for cloud in (row['active'], row['previous']) if cloud}
+    """Clouds where this project still has a server, kept on the project as each report is applied, so deleting old
+    reports cannot lose one. After two switches three can be billed, which active/previous alone would miss. A project
+    saved before this was kept gets it from its reports once; if those may already be trimmed (older than the
+    retention), it is unknown (None)."""
+    if row.get('servers') is not None:
+        return json.loads(row['servers'])
+    if row['created_at'] < now_ms() - REPORT_DAYS * DAY:
+        return None
+    servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud})
     for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(STATE_EVENTS))}) ORDER BY at, id",
                          row['id'], *STATE_EVENTS):
-        data = json.loads(report['data'])
-        if report['event'] == 'switch_failed':
-            return None
-        if report['event'] == 'destroyed':
-            servers.discard(data.get('cloud'))
-        else:
-            servers.update(cloud for cloud in (data.get('cloud'), data.get('from')) if cloud in CLOUDS)
-    return sorted(servers)
+        servers = next_servers(servers, {**json.loads(report['data']), 'event': report['event']})
+    return servers
 
 
 def llm_accounts(user_id):

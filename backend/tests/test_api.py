@@ -543,6 +543,13 @@ def test_cost_estimate_counts_every_standby_left_by_earlier_switches(client, fak
 
     back = ask('roll back')['costChange']
     assert (back['from'], back['to'], back['afterRemoving']) == (43, 43, 38), 'AWS is still billed although it is neither active nor previous'
+    assert json.loads(db.one('SELECT servers FROM projects WHERE id = ?', project)['servers']) == ['aws', 'gcp', 'hetzner']
+
+    # The background job deletes reports older than a year. The list lives on the project, so the estimate holds.
+    db.run('UPDATE reports SET at = 0 WHERE project_id = ?', project)
+    db.run('DELETE FROM reports WHERE at < ?', 1)
+    back = ask('roll back')['costChange']
+    assert (back['from'], back['to'], back['afterRemoving']) == (43, 43, 38), 'deleting old reports lost a billed server'
 
     # Destroying AWS takes it out of the estimate.
     assert send({'event': 'destroyed', 'cloud': 'aws', 'requestId': approved_run(project, 'destroy', 'aws', at=4)})['applied']
@@ -553,3 +560,17 @@ def test_cost_estimate_counts_every_standby_left_by_earlier_switches(client, fak
     failed = approved_run(project, 'switch', 'aws', 'hetzner', at=5)
     assert send({'event': 'switch_failed', 'cloud': 'hetzner', 'requestId': failed})['applied']
     assert ask('roll back')['costChange'] is None
+
+
+def test_projects_saved_before_the_server_list_get_it_from_reports_or_show_no_estimate(client, fake_hosts, monkeypatch):
+    from cloudhop.main import DAY, billed_servers
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    now = __import__('cloudhop.timeutil', fromlist=['now_ms']).now_ms()
+    for project_id, created in (('recent', now - DAY), ('old', now - 400 * DAY)):
+        db.run("""INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, clouds, active, previous, created_at)
+                  VALUES (?, 'u', 'github', ?, 'a', ?, 'cloud', '{}', 'hetzner', 'gcp', ?)""", project_id, f'acme/{project_id}', project_id, created)
+        for at, event, data in ((1, 'deployed', {'cloud': 'aws'}), (2, 'switched', {'cloud': 'gcp', 'from': 'aws'}), (3, 'switched', {'cloud': 'hetzner', 'from': 'gcp'})):
+            db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', project_id, at, event, json.dumps({'event': event, **data}))
+    row = lambda project_id: db.one('SELECT * FROM projects WHERE id = ?', project_id)  # noqa: E731
+    assert billed_servers(row('recent')) == ['aws', 'gcp', 'hetzner'], 'a project younger than the retention has its full history'
+    assert billed_servers(row('old')) is None, 'older reports may be gone, so the list is unknown and no estimate is shown'

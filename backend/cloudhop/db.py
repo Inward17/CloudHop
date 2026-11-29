@@ -38,7 +38,10 @@ CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, 
 CREATE INDEX IF NOT EXISTS runs_by_project ON runs (project_id, at);
 """
 # Columns added after the first release. SQLite cannot add them in CREATE TABLE IF NOT EXISTS, so add when missing.
-COLUMNS = {'projects': [('kind', "TEXT NOT NULL DEFAULT 'cloud'"), ('hosting', "TEXT NOT NULL DEFAULT '{}'"), ('health_path', "TEXT NOT NULL DEFAULT '/'")]}
+COLUMNS = {'projects': [('kind', "TEXT NOT NULL DEFAULT 'cloud'"), ('hosting', "TEXT NOT NULL DEFAULT '{}'"), ('health_path', "TEXT NOT NULL DEFAULT '/'"),
+                         # Clouds still billed for this project, as JSON: a list, or null when unknown. NULL (never set) is
+                         # worked out once from the reports; see main.billed_servers.
+                         ('servers', 'TEXT')]}
 
 _conn = None
 _lock = threading.RLock()
