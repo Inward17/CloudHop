@@ -1776,13 +1776,15 @@ async def tool_get_activity(user, project_id='', limit='30'):
 async def tool_propose_action(user, project_id, request):
     """Turns a request into the same proposal the dashboard shows. Nothing runs: the link opens it for approval."""
     row = mcp_project(user, project_id)
-    proposal = proposal_for(request, public_project(row))
+    # Same inputs as the dashboard's command route, so the cost estimate counts every billed server.
+    proposal = proposal_for(request, {**public_project(row), 'servers': billed_servers(row)})
     if proposal.get('reply'):
         return {'proposed': False, 'reply': proposal['reply']}
     # The link carries the short command this proposal stands for ("switch to gcp"), not the request, which can be long
     # or mention the action anywhere: the dashboard rebuilds exactly this proposal from it.
     command = agent.PHRASES[proposal['action']].format(proposal['cloud'])
     return {'proposed': True, 'summary': proposal['summary'], 'action': proposal['action'], 'cloud': proposal['cloud'], 'warnings': proposal.get('warnings') or [],
+            'costChange': proposal.get('costChange'),
             'approve': dashboard_link(f"p/{row['id']}?ask={quote(command)}"),
             'note': 'Not started. The user approves it in the Cloudhop dashboard by opening the approve link.'}
 

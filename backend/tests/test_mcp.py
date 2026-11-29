@@ -141,6 +141,11 @@ def test_cloud_project_proposals_link_to_the_dashboard_and_deleting_the_profile_
     proposed = call(client, token, 'propose_action', project_id='p1', request='switch to gcp')['structuredContent']
     assert proposed['proposed'] is True and proposed['action'] == 'switch' and proposed['cloud'] == 'gcp'
     assert proposed['approve'] == 'http://localhost:5173/#/p/p1?ask=switch%20to%20gcp' and proposed['warnings']
+    assert proposed['costChange'] is None, 'an old project with no server list gets no estimate'
+    # With the project's server list (AWS live, Hetzner kept from earlier), the assistant gets the same estimate as the dashboard.
+    db.run("""UPDATE projects SET servers = '["aws", "hetzner"]' WHERE id = 'p1'""")
+    cost = call(client, token, 'propose_action', project_id='p1', request='switch to gcp')['structuredContent']['costChange']
+    assert (cost['from'], cost['to'], cost['afterRemoving']) == (25, 43, 23)
     assert db.all('SELECT * FROM runs') == []
     assert call(client, token, 'plan_move', project_id='p1', to='vercel')['isError'] is True
 
