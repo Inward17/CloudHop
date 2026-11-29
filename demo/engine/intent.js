@@ -29,6 +29,9 @@ export function proposalFor(text, project) {
   const connected = Object.keys(project.clouds);
   const clouds = mentionedClouds(input);
   const { active, previous } = project;
+  // Every server still billed (the mock works it out from the reports, like the backend); null means unknown.
+  const billed = 'servers' in project ? project.servers : [active, previous];
+  const costs = (target, standby = null) => (billed === null ? null : costChange(billed, target, standby));
   const requireConnected = (cloud) => (connected.includes(cloud) ? null : { reply: `${CLOUD_NAMES[cloud]} is not connected yet.` });
   const onlyOr = (cloud) => cloud ?? active ?? (connected.length === 1 ? connected[0] : null);
 
@@ -42,7 +45,7 @@ export function proposalFor(text, project) {
       return { reply: 'Switch refused: portability report found parts that cannot move automatically. Fix those first.' };
     }
     return requireConnected(cloud) ?? {
-      action: 'switch', cloud, source: active, costChange: costChange([active, previous], cloud, active),
+      action: 'switch', cloud, source: active, costChange: costs(cloud, active),
       summary: `Move app from ${CLOUD_NAMES[active]} to ${CLOUD_NAMES[cloud]}`,
       warnings: [
         'App stops accepting requests while the database is copied. Larger databases mean longer downtime.',
@@ -54,7 +57,7 @@ export function proposalFor(text, project) {
   if (/\b(roll ?back|undo|revert)\b/.test(input)) {
     if (!previous || !active) return { reply: 'There is no previous cloud to roll back to.' };
     return {
-      action: 'rollback', cloud: previous, source: active, costChange: costChange([active, previous], previous, active),
+      action: 'rollback', cloud: previous, source: active, costChange: costs(previous, active),
       summary: `Go back from ${CLOUD_NAMES[active]} to ${CLOUD_NAMES[previous]}`,
       warnings: [`Data written on ${CLOUD_NAMES[active]} since the switch will not be copied back.`],
     };
@@ -88,7 +91,7 @@ export function proposalFor(text, project) {
     if (!cloud) return { reply: 'Say which cloud to deploy to.' };
     if (active && cloud !== active) return { reply: `App runs on ${CLOUD_NAMES[active]}. Say "switch to ${cloud}" to move it.` };
     return requireConnected(cloud) ?? {
-      action: 'deploy', cloud, source: '', costChange: active ? null : costChange([previous], cloud),
+      action: 'deploy', cloud, source: '', costChange: active ? null : costs(cloud),
       summary: `Deploy latest default branch to ${CLOUD_NAMES[cloud]}`,
       warnings: ['Creates one small VM and a public address. You start paying the cloud provider.'],
     };

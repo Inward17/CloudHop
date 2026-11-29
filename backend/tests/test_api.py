@@ -522,3 +522,34 @@ def test_a_matching_report_exactly_at_the_scan_boundary_is_returned_once(client,
         if not cursor:
             break
     assert seen == [9000, 5000], 'both errors, each exactly once'
+
+
+def test_cost_estimate_counts_every_standby_left_by_earlier_switches(client, fake_hosts, monkeypatch):
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)  # keyword rules answer, so the proposal is deterministic
+    sign_in(client)
+    fake_hosts(github_routes())
+    account = client.post('/api/accounts', json={'kind': 'github_token', 'token': TOKEN}, headers=ORIGIN).json()['id']
+    created = client.post('/api/projects', json={'accountId': account, 'repo': REPO}, headers=ORIGIN).json()
+    project = created['id']
+    db.run('UPDATE projects SET clouds = ? WHERE id = ?', json.dumps({'aws': {}, 'gcp': {}, 'hetzner': {}}), project)
+    send = lambda body: client.post('/api/report', json=body, headers={'Authorization': f"Bearer {created['reportToken']}"}).json()  # noqa: E731
+    ask = lambda text: client.post(f'/api/projects/{project}/command', json={'text': text}, headers=ORIGIN).json()  # noqa: E731
+
+    # AWS, then GCP, then Hetzner, never destroying anything: all three servers are still billed.
+    assert send({'event': 'deployed', 'cloud': 'aws', 'requestId': approved_run(project, 'deploy', 'aws', at=1)})['applied']
+    assert send({'event': 'switched', 'cloud': 'gcp', 'from': 'aws', 'requestId': approved_run(project, 'switch', 'gcp', 'aws', at=2)})['applied']
+    assert send({'event': 'switched', 'cloud': 'hetzner', 'from': 'gcp', 'requestId': approved_run(project, 'switch', 'hetzner', 'gcp', at=3)})['applied']
+    assert dict(db.one('SELECT active, previous FROM projects WHERE id = ?', project)) == {'active': 'hetzner', 'previous': 'gcp'}
+
+    back = ask('roll back')['costChange']
+    assert (back['from'], back['to'], back['afterRemoving']) == (43, 43, 38), 'AWS is still billed although it is neither active nor previous'
+
+    # Destroying AWS takes it out of the estimate.
+    assert send({'event': 'destroyed', 'cloud': 'aws', 'requestId': approved_run(project, 'destroy', 'aws', at=4)})['applied']
+    back = ask('roll back')['costChange']
+    assert (back['from'], back['to'], back['afterRemoving']) == (23, 23, 18)
+
+    # After a failed switch the reports cannot say whether the target server exists, so no estimate is shown.
+    failed = approved_run(project, 'switch', 'aws', 'hetzner', at=5)
+    assert send({'event': 'switch_failed', 'cloud': 'hetzner', 'requestId': failed})['applied']
+    assert ask('roll back')['costChange'] is None

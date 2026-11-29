@@ -30,4 +30,9 @@ for (const cloud of ['gcp', 'digitalocean', 'hetzner', 'hostinger']) {
 }
 const back = proposalFor('roll back', { ...project(['hetzner'], 'hetzner'), previous: 'aws' }).costChange;
 assert.deepEqual([back.from, back.to, back.afterRemoving], [25, 25, 20], 'rollback keeps both servers');
+// With the full list of billed servers (AWS, GCP, Hetzner after two switches), every one is counted; null means unknown.
+const chain = { ...project(['gcp', 'hetzner'], 'hetzner'), previous: 'gcp', servers: ['aws', 'gcp', 'hetzner'] };
+const rolled = proposalFor('roll back', chain).costChange;
+assert.deepEqual([rolled.from, rolled.to, rolled.afterRemoving], [43, 43, 38]);
+assert.equal(proposalFor('roll back', { ...chain, servers: null }).costChange, null);
 console.log('demo intent: ok');

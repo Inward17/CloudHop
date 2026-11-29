@@ -112,6 +112,18 @@ function runDemoMove(item, move) {
   }, 900 * (index + 1)));
 }
 
+// Same as the backend's billed_servers: every server the project still pays for, from its deploy, switch, rollback and
+// destroy reports (a switch keeps the old server), or null after a failed switch, when that cannot be known.
+function billedServers(item) {
+  const servers = new Set([item.active, item.previous].filter(Boolean));
+  for (const report of [...reports].filter((entry) => entry.projectId === item.id).sort((a, b) => a.at - b.at)) {
+    if (report.event === 'switch_failed') return null;
+    if (report.event === 'destroyed') servers.delete(report.cloud);
+    else if (['deployed', 'switched', 'rolled_back'].includes(report.event)) [report.cloud, report.from].filter(Boolean).forEach((cloud) => servers.add(cloud));
+  }
+  return [...servers].sort();
+}
+
 // A week of history for the storefront: deploy on AWS, move to GCP, daily cost reports, uptime checks.
 function addReport(projectId, at, event, data) {
   reports.push({ projectId, at, event, ...data, event });
@@ -501,7 +513,7 @@ async function handle(method, path, query, body) {
     item.portability = 'auto';
     return { prUrl: item.prUrl, portability: 'auto', reachable: true };
   }
-  if (section === 'command') return proposalFor(body.text, item);
+  if (section === 'command') return proposalFor(body.text, { ...item, servers: billedServers(item) });
   if (section === 'explain') return { reply: 'In the real product the agent reads this failure\'s log and your repo, then explains the cause and the fix here. The demo has no model behind it.' };
   if (section === 'run') {
     if (!body.approved) fail(400, 'Action needs approval');

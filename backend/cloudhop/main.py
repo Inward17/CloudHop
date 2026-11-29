@@ -943,7 +943,7 @@ async def run_action(project_id: str, request: Request, session=Session):
 async def command(project_id: str, request: Request, session=Session):
     body = await read_json(request)
     row = get_row('projects', project_id, session['user']['id'])
-    project = public_project(row)
+    project = {**public_project(row), 'servers': billed_servers(row)}
     text = str(body.get('text') or '').strip()[:2000]
     llm = user_llm(session['user']['id'])
     if not (llm or agent.enabled()) or not text:
@@ -955,6 +955,24 @@ async def command(project_id: str, request: Request, session=Session):
     except agent.AgentError:
         # Keyword rules still handle the common commands.
         return proposal_for(text, project)
+
+
+def billed_servers(row):
+    """Clouds where this project still has a server, from its applied pipeline reports: deploys, switches and rollbacks
+    add one, a destroy removes it. A switch keeps the old server as standby, so after two switches three can be billed,
+    which the active/previous pair alone would miss. None when a failed switch may have left a server the reports do
+    not name, so the cost estimate is left out instead of being wrong."""
+    servers = {cloud for cloud in (row['active'], row['previous']) if cloud}
+    for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(STATE_EVENTS))}) ORDER BY at, id",
+                         row['id'], *STATE_EVENTS):
+        data = json.loads(report['data'])
+        if report['event'] == 'switch_failed':
+            return None
+        if report['event'] == 'destroyed':
+            servers.discard(data.get('cloud'))
+        else:
+            servers.update(cloud for cloud in (data.get('cloud'), data.get('from')) if cloud in CLOUDS)
+    return sorted(servers)
 
 
 def llm_accounts(user_id):
