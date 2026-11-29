@@ -95,10 +95,11 @@ class Server:
         listed = (await self.request('tools/list')).get('tools') or []
         found = []
         for tool in listed[:MAX_TOOLS]:
-            if not isinstance(tool, dict) or not isinstance(tool.get('name'), str):
+            # The full name is what the server answers to; only the name shown to the model is shortened (agent_tools).
+            if not isinstance(tool, dict) or not isinstance(tool.get('name'), str) or not 0 < len(tool['name']) <= 256:
                 continue
             read_only = (tool.get('annotations') or {}).get('readOnlyHint') is True
-            found.append({'name': tool['name'][:64], 'description': str(tool.get('description') or '')[:500],
+            found.append({'name': tool['name'], 'description': str(tool.get('description') or '')[:500],
                           'inputSchema': tool.get('inputSchema') if isinstance(tool.get('inputSchema'), dict) else {'type': 'object', 'properties': {}},
                           'readOnly': read_only})
         return found

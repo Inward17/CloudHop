@@ -148,3 +148,24 @@ def test_two_accounts_with_the_same_label_both_keep_their_tools(web, monkeypatch
     results = [item['content'] for item in fake.tool_results()]
     assert results == ['<outside_mcp_result>from the first</outside_mcp_result>', '<outside_mcp_result>from the second</outside_mcp_result>']
     assert [call['message']['params']['arguments'] for call in second if call['message'].get('method') == 'tools/call'] == [{'query': 'b'}]
+
+
+def test_a_long_tool_name_is_shortened_for_the_model_but_called_by_its_full_name(web, monkeypatch, fake_hosts):
+    long_name = 'search_the_team_runbook_for_incident_notes_and_postmortems_by_keyword_v2'
+    assert len(long_name) > 64
+    calls = []
+    original = list(TOOLS)
+    TOOLS.append({'name': long_name, 'description': 'Long name.', 'annotations': {'readOnlyHint': True},
+                  'inputSchema': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}})
+    try:
+        fake_hosts({**ROUTES, MCP: mcp_server(calls, answer='found it')})
+        project_id = project(web, ['gcp'])
+        add_server(web)
+        alias = tool_name(long_name)[:64]
+        fake = claude(monkeypatch, tool(alias, query='outage'), says('Found it.'))
+        assert ask(web, project_id, 'search')['reply'] == 'Found it.'
+        assert alias in {item['name'] for item in fake.requests[0]['tools']} and len(alias) == 64
+        sent = [call['message']['params'] for call in calls if call['message'].get('method') == 'tools/call']
+        assert sent == [{'name': long_name, 'arguments': {'query': 'outage'}}], 'the server gets the full name'
+    finally:
+        TOOLS[:] = original
