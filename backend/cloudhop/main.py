@@ -938,9 +938,12 @@ async def run_action(project_id: str, request: Request, session=Session):
     except Exception:
         db.run("UPDATE runs SET status = 'failed' WHERE id = ?", request_id)
         raise
-    # Audit trail: who approved what, shown in the project's history.
-    db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'requested',
-           json.dumps({'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}))
+    # Audit trail: who approved what, shown in the project's history. The same write counts the server the run may create.
+    requested = {'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}
+    db.batch([
+        ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), 'requested', json.dumps(requested))),
+        ('UPDATE projects SET servers = ? WHERE id = ?', (json.dumps(next_servers(billed_servers(row), requested)), row['id'])),
+    ])
     return {'started': True, 'requestId': request_id}
 
 
@@ -962,18 +965,25 @@ async def command(project_id: str, request: Request, session=Session):
         return proposal_for(text, project)
 
 
-def next_servers(servers, report):
-    """The billed servers after one applied report. Deploys, switches and rollbacks add a server (a switch keeps the
-    old one as standby), a destroy removes one. A failed switch may have left a server no report names, so from then
-    on the list is unknown (None) and no cost estimate is shown."""
-    if servers is None or report['event'] == 'switch_failed':
+# Events that change which servers exist: the approval ('requested') and the pipeline's reports.
+SERVER_EVENTS = ('requested', *STATE_EVENTS)
+
+
+def next_servers(servers, event):
+    """The billed servers after one event. A run can create its server and then fail without reporting, so an approved
+    deploy or switch counts its target at once ('requested'); the estimate can then run high after a failed run, never
+    low. Reports add what they name (a switch keeps the old server as standby), and a destroy removes its cloud."""
+    if servers is None:
         return None
     servers = set(servers)
-    if report['event'] == 'destroyed':
-        servers.discard(report.get('cloud'))
-    else:
-        servers.update(cloud for cloud in (report.get('cloud'), report.get('from')) if cloud in CLOUDS)
-    return sorted(servers)
+    if event['event'] == 'requested':
+        if event.get('action') in ('deploy', 'switch'):
+            servers.add(event.get('cloud'))
+    elif event['event'] == 'destroyed':
+        servers.discard(event.get('cloud'))
+    elif event['event'] != 'switch_failed':  # A failed switch's target was counted when it was approved.
+        servers.update(cloud for cloud in (event.get('cloud'), event.get('from')) if cloud in CLOUDS)
+    return sorted(cloud for cloud in servers if cloud in CLOUDS)
 
 
 def billed_servers(row):
@@ -986,8 +996,8 @@ def billed_servers(row):
     if row['created_at'] < now_ms() - REPORT_DAYS * DAY:
         return None
     servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud})
-    for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(STATE_EVENTS))}) ORDER BY at, id",
-                         row['id'], *STATE_EVENTS):
+    for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(SERVER_EVENTS))}) ORDER BY at, id",
+                         row['id'], *SERVER_EVENTS):
         servers = next_servers(servers, {**json.loads(report['data']), 'event': report['event']})
     return servers
 

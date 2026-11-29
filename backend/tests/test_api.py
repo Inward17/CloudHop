@@ -556,10 +556,16 @@ def test_cost_estimate_counts_every_standby_left_by_earlier_switches(client, fak
     back = ask('roll back')['costChange']
     assert (back['from'], back['to'], back['afterRemoving']) == (23, 23, 18)
 
-    # After a failed switch the reports cannot say whether the target server exists, so no estimate is shown.
-    failed = approved_run(project, 'switch', 'aws', 'hetzner', at=5)
-    assert send({'event': 'switch_failed', 'cloud': 'hetzner', 'requestId': failed})['applied']
-    assert ask('roll back')['costChange'] is None
+    # A run can create its server and then fail without reporting anything, so an approved switch counts its target
+    # at once: approving a switch back to AWS makes the estimate include AWS before any report arrives.
+    started = client.post(f'/api/projects/{project}/run', json={'action': 'switch', 'cloud': 'aws', 'source': 'hetzner', 'approved': True}, headers=ORIGIN)
+    assert started.status_code == 202, started.text
+    assert json.loads(db.one('SELECT servers FROM projects WHERE id = ?', project)['servers']) == ['aws', 'gcp', 'hetzner']
+    back = ask('roll back')['costChange']
+    assert (back['from'], back['to']) == (43, 43), 'the server the approved run may have created is counted'
+    # A failed switch leaves the list as it is: its target was already counted, so the estimate may run high, never low.
+    assert send({'event': 'switch_failed', 'cloud': 'hetzner', 'requestId': started.json()['requestId']})['applied']
+    assert ask('roll back')['costChange']['to'] == 43
 
 
 def test_projects_saved_before_the_server_list_get_it_from_reports_or_show_no_estimate(client, fake_hosts, monkeypatch):
@@ -569,8 +575,22 @@ def test_projects_saved_before_the_server_list_get_it_from_reports_or_show_no_es
     for project_id, created in (('recent', now - DAY), ('old', now - 400 * DAY)):
         db.run("""INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, clouds, active, previous, created_at)
                   VALUES (?, 'u', 'github', ?, 'a', ?, 'cloud', '{}', 'hetzner', 'gcp', ?)""", project_id, f'acme/{project_id}', project_id, created)
-        for at, event, data in ((1, 'deployed', {'cloud': 'aws'}), (2, 'switched', {'cloud': 'gcp', 'from': 'aws'}), (3, 'switched', {'cloud': 'hetzner', 'from': 'gcp'})):
+        for at, event, data in ((1, 'deployed', {'cloud': 'aws'}), (2, 'switched', {'cloud': 'gcp', 'from': 'aws'}), (3, 'switched', {'cloud': 'hetzner', 'from': 'gcp'}),
+                                (4, 'requested', {'action': 'switch', 'cloud': 'digitalocean', 'source': 'hetzner'}), (5, 'switch_failed', {'cloud': 'hetzner'})):
             db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', project_id, at, event, json.dumps({'event': event, **data}))
     row = lambda project_id: db.one('SELECT * FROM projects WHERE id = ?', project_id)  # noqa: E731
-    assert billed_servers(row('recent')) == ['aws', 'gcp', 'hetzner'], 'a project younger than the retention has its full history'
+    assert billed_servers(row('recent')) == ['aws', 'digitalocean', 'gcp', 'hetzner'], 'full history, including a failed switch counted when approved'
     assert billed_servers(row('old')) is None, 'older reports may be gone, so the list is unknown and no estimate is shown'
+
+
+def test_a_first_deploy_that_never_reports_still_counts_its_server(client, fake_hosts, monkeypatch):
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    sign_in(client)
+    fake_hosts(github_routes())
+    account = client.post('/api/accounts', json={'kind': 'github_token', 'token': TOKEN}, headers=ORIGIN).json()['id']
+    project = client.post('/api/projects', json={'accountId': account, 'repo': REPO}, headers=ORIGIN).json()['id']
+    db.run("UPDATE projects SET clouds = ?, pr_url = 'https://github.com/acme/shop/pull/1' WHERE id = ?", json.dumps({'aws': {}, 'gcp': {}}), project)
+    assert client.post(f'/api/projects/{project}/run', json={'action': 'deploy', 'cloud': 'gcp', 'approved': True}, headers=ORIGIN).status_code == 202
+    # The run fails after creating the GCP server and reports nothing. Deploying to AWS next counts both.
+    nxt = client.post(f'/api/projects/{project}/command', json={'text': 'deploy to aws'}, headers=ORIGIN).json()['costChange']
+    assert (nxt['from'], nxt['to']) == (18, 38)
