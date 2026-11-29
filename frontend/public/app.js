@@ -477,6 +477,20 @@ document.addEventListener('click', (event) => {
 
 /* Sign in */
 
+// Where to go after sign-in: a local dashboard link only (#/...), never the sign-in pages themselves, kept for this tab.
+const RETURN_KEY = 'cloudhop-return';
+const returnable = (hash) => typeof hash === 'string' && /^#\/[\w\-/?=&%.~+]{1,500}$/.test(hash) && !/^#\/(signin|denied)?(\?|$)/.test(hash);
+function rememberReturn(hash) {
+  try { if (returnable(hash)) sessionStorage.setItem(RETURN_KEY, hash); } catch { /* Storage blocked: sign-in lands on Home. */ }
+}
+function takeReturn() {
+  try {
+    const hash = sessionStorage.getItem(RETURN_KEY);
+    sessionStorage.removeItem(RETURN_KEY);
+    return returnable(hash) ? hash : null;
+  } catch { return null; }
+}
+
 function renderGate(denied = false) {
   clearInterval(pollTimer);
   const parts = [];
@@ -491,9 +505,10 @@ function renderGate(denied = false) {
     form.onsubmit = action(button, async () => {
       const result = await api('/auth/login', { method: 'POST', body: { token: input.value } });
       user = (await api('/auth/me')).user;
+      const next = takeReturn() ?? '#/';
       // Changing the hash already triggers routing; calling route() too would render twice at once.
-      if (location.hash === '#/') route();
-      else location.hash = '#/';
+      if (location.hash === next) route();
+      else location.hash = next;
     });
     parts.push(form);
   }
@@ -2323,6 +2338,8 @@ async function route() {
     // A signed-out visit to the plain address shows the homepage; its buttons come back to #/signin. Any other
     // link (sign-in errors, #/denied, a deep link) still shows the sign-in screen.
     if (!path && !location.search) return location.replace('home.html');
+    // A deep link (an assistant's approval link, say) is kept for after sign-in, which otherwise lands on Home.
+    rememberReturn(location.hash);
     return renderGate(parts[0] === 'denied');
   }
   // Slow pages show a placeholder after a moment; fast ones never flash it. Only the newest navigation may draw it,
@@ -2393,5 +2410,8 @@ document.body.append(palette, proposalDialog);
   } catch {
     showToast('Cannot reach the Cloudhop backend. Is it running?');
   }
+  // Back from GitHub sign-in (which lands on Home): carry on to the link that asked for it.
+  const back = user ? takeReturn() : null;
+  if (back) history.replaceState(null, '', back);
   route();
 })();
