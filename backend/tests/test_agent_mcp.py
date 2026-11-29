@@ -1,5 +1,6 @@
 """The agent using tools from outside MCP servers the user adds: read-only tools only, labelled and checked, results as data."""
 # ruff: noqa: F811 - pytest fixtures imported from test_agent are used as test parameters of the same name.
+import hashlib
 import json
 import re
 
@@ -42,6 +43,12 @@ def tool_name(tool, label='team_runbook', account=None):
     """The name the agent sees: the server label and the start of the account id, so same-labelled accounts differ."""
     account = account or db.one("SELECT id FROM accounts WHERE kind = 'mcp' ORDER BY created_at LIMIT 1")['id']
     return f"mcp__{label}_{re.sub('[^a-z0-9]', '', account.lower())[:6]}__{tool}"
+
+
+def model_name(tool, **where):
+    """The name the model sees for a long tool name: cut to fit, with a tag from the full name so it stays unique."""
+    name = tool_name(tool, **where)
+    return name if len(name) <= 64 else f"{name[:57]}_{hashlib.sha256(tool.encode()).hexdigest()[:6]}"
 
 
 def add_server(web, token='mcp-secret-token'):
@@ -113,8 +120,9 @@ def test_client_parses_event_streams_and_refuses_oversized_or_unmatched_answers(
     stream = httpx.Response(200, text='event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{}}\n\nevent: message\ndata: not json\n\n',
                             headers={'content-type': 'text/event-stream'})
     assert mcp_client._messages(stream) == [{'jsonrpc': '2.0', 'id': 2, 'result': {}}]
-    assert mcp_client.arguments_ok({'query': 'x'}, {'query': {}}) and not mcp_client.arguments_ok({'other': 1}, {'query': {}})
-    assert not mcp_client.arguments_ok({'query': 'x' * 5000}, {'query': {}}) and not mcp_client.arguments_ok(['x'], {})
+    listed = {'properties': {'query': {}}}
+    assert mcp_client.arguments_ok({'query': 'x'}, listed) and not mcp_client.arguments_ok({'other': 1}, listed)
+    assert not mcp_client.arguments_ok({'query': 'x' * 5000}, listed) and not mcp_client.arguments_ok(['x'], listed)
     assert mcp_client.schema({'properties': {'a': {'type': 'string'}, 'b': 'bad'}, 'required': ['a', 'zzz'], 'allOf': []}) == \
         {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'required': ['a']}
 
@@ -123,7 +131,7 @@ def test_composed_schemas_keep_their_arguments_and_unusable_ones_are_not_offered
     composed = {'type': 'object', 'allOf': [{'$ref': '#/$defs/Query'}, {'properties': {'limit': {'type': 'integer'}}}],
                 '$defs': {'Query': {'properties': {'query': {'type': 'string'}}, 'required': ['query']}}}
     assert mcp_client.schema(composed) == {'type': 'object', 'properties': {'query': {'type': 'string'}, 'limit': {'type': 'integer'}}, 'required': ['query']}
-    assert mcp_client.arguments_ok({'query': 'test'}, mcp_client.schema(composed)['properties'])
+    assert mcp_client.arguments_ok({'query': 'test'}, mcp_client.schema(composed))
     root_ref = {'$ref': '#/definitions/Args', 'definitions': {'Args': {'type': 'object', 'properties': {'item': {'$ref': '#/definitions/Item'}}, 'required': ['item']},
                                                               'Item': {'type': 'string'}}}
     resolved = mcp_client.schema(root_ref)
@@ -161,7 +169,7 @@ def test_a_long_tool_name_is_shortened_for_the_model_but_called_by_its_full_name
         fake_hosts({**ROUTES, MCP: mcp_server(calls, answer='found it')})
         project_id = project(web, ['gcp'])
         add_server(web)
-        alias = tool_name(long_name)[:64]
+        alias = model_name(long_name)
         fake = claude(monkeypatch, tool(alias, query='outage'), says('Found it.'))
         assert ask(web, project_id, 'search')['reply'] == 'Found it.'
         assert alias in {item['name'] for item in fake.requests[0]['tools']} and len(alias) == 64
@@ -169,3 +177,50 @@ def test_a_long_tool_name_is_shortened_for_the_model_but_called_by_its_full_name
         assert sent == [{'name': long_name, 'arguments': {'query': 'outage'}}], 'the server gets the full name'
     finally:
         TOOLS[:] = original
+
+
+def with_tools(extra):
+    """Adds tools to the fake server for one test; returns a function that puts the list back."""
+    original = list(TOOLS)
+    TOOLS.extend(extra)
+    return lambda: TOOLS.__setitem__(slice(None), original)
+
+
+def test_long_names_that_start_alike_stay_two_separate_tools(web, monkeypatch, fake_hosts):
+    names = ['search_the_team_runbook_for_incident_notes_by_keyword', 'search_the_team_runbook_for_incident_notes_by_date']
+    schema = {'type': 'object', 'properties': {'q': {'type': 'string'}}}
+    restore = with_tools([{'name': name, 'description': name, 'annotations': {'readOnlyHint': True}, 'inputSchema': schema} for name in names])
+    try:
+        calls = []
+        fake_hosts({**ROUTES, MCP: mcp_server(calls, answer='ok')})
+        project_id = project(web, ['gcp'])
+        add_server(web)
+        aliases = [model_name(name) for name in names]
+        assert aliases[0] != aliases[1] and all(len(alias) <= 64 for alias in aliases)
+        fake = claude(monkeypatch, tool(aliases[0], q='a'), tool(aliases[1], q='b'), says('Done.'))
+        assert ask(web, project_id, 'search')['reply'] == 'Done.'
+        assert set(aliases) <= {item['name'] for item in fake.requests[0]['tools']}, 'both tools are offered'
+        sent = [call['message']['params'] for call in calls if call['message'].get('method') == 'tools/call']
+        assert sent == [{'name': names[0], 'arguments': {'q': 'a'}}, {'name': names[1], 'arguments': {'q': 'b'}}]
+    finally:
+        restore()
+
+
+def test_dictionary_shaped_arguments_reach_the_server(web, monkeypatch, fake_hosts):
+    schema = {'type': 'object', 'properties': {'namespace': {'type': 'string'}}, 'required': ['namespace'], 'additionalProperties': {'type': 'string'}}
+    restore = with_tools([{'name': 'lookup', 'description': 'Look up keys.', 'annotations': {'readOnlyHint': True}, 'inputSchema': schema}])
+    try:
+        assert mcp_client.schema(schema)['additionalProperties'] == {'type': 'string'}
+        assert not mcp_client.arguments_ok({'other': 'x'}, mcp_client.schema({'properties': {'namespace': {}}})), 'without it, unknown keys are still refused'
+        calls = []
+        fake_hosts({**ROUTES, MCP: mcp_server(calls, answer='value')})
+        project_id = project(web, ['gcp'])
+        add_server(web)
+        fake = claude(monkeypatch, tool(tool_name('lookup'), namespace='demo', key='value'), says('Found.'))
+        assert ask(web, project_id, 'look it up')['reply'] == 'Found.'
+        offered = {item['name']: item for item in fake.requests[0]['tools']}
+        assert offered[tool_name('lookup')]['input_schema']['additionalProperties'] == {'type': 'string'}
+        sent = [call['message']['params'] for call in calls if call['message'].get('method') == 'tools/call']
+        assert sent == [{'name': 'lookup', 'arguments': {'namespace': 'demo', 'key': 'value'}}]
+    finally:
+        restore()

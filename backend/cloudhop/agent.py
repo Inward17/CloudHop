@@ -344,7 +344,7 @@ async def _run_tool(tools, name, arguments):
     """Returns (text, failed). Models without strict schemas can send anything, so names and arguments are checked here."""
     if name in tools.mcp:
         outside = tools.mcp[name]
-        if not mcp_client.arguments_ok(arguments, outside['properties']):
+        if not mcp_client.arguments_ok(arguments, outside['schema']):
             return 'Invalid arguments.', True
         try:
             text, failed = await outside['server'].call(outside['tool'], arguments)
