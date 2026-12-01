@@ -11,7 +11,7 @@ Deploy an app from your repo to your own cloud, watch it, and move it to another
 - **Deploy** from GitHub, GitLab, Bitbucket or Azure DevOps to AWS, GCP, DigitalOcean, Hetzner or your own Hostinger server.
 - **Move** between those clouds with the database copied, or between 12 hosting platforms (Vercel, Netlify, Cloudflare Pages, Render, Fly.io and more), settings included.
 - **Watch** uptime, response time, spend and server load, with a log of every action.
-- **Ask** in plain words ("switch to gcp"). Clear commands use built-in rules; an AI model only helps with questions and failed runs.
+- **Ask** in plain words ("switch to gcp"). Plain commands use built-in rules; an AI model only helps with questions, longer requests and failed runs.
 - **Connect AI assistants** such as Claude or Cursor over MCP. They can read and propose, never approve.
 
 ## Quick start
