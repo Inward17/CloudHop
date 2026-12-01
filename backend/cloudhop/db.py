@@ -89,6 +89,11 @@ def run(sql, *args):
         return conn().execute(sql, args).rowcount
 
 
+def locked():
+    """The database lock, for a read and the writes that depend on it: nothing else can write in between."""
+    return _lock
+
+
 def batch(statements):
     """Runs (sql, args) pairs in one transaction."""
     with _lock:

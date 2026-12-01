@@ -594,3 +594,38 @@ def test_a_first_deploy_that_never_reports_still_counts_its_server(client, fake_
     # The run fails after creating the GCP server and reports nothing. Deploying to AWS next counts both.
     nxt = client.post(f'/api/projects/{project}/command', json={'text': 'deploy to aws'}, headers=ORIGIN).json()['costChange']
     assert (nxt['from'], nxt['to']) == (18, 38)
+
+
+def test_server_list_changes_made_while_a_request_waits_are_kept(client, fake_hosts, monkeypatch):
+    from cloudhop import main
+    sign_in(client)
+    fake_hosts(github_routes())
+    account = client.post('/api/accounts', json={'kind': 'github_token', 'token': TOKEN}, headers=ORIGIN).json()['id']
+    created = client.post('/api/projects', json={'accountId': account, 'repo': REPO}, headers=ORIGIN).json()
+    project = created['id']
+    db.run("""UPDATE projects SET clouds = ?, pr_url = 'https://github.com/acme/shop/pull/1', active = 'hetzner', previous = 'aws',
+              servers = '["aws", "hetzner"]' WHERE id = ?""", json.dumps({'aws': {}, 'hetzner': {}}), project)
+    servers = lambda: json.loads(db.one('SELECT servers FROM projects WHERE id = ?', project)['servers'])  # noqa: E731
+
+    # A destroy of AWS is applied while a verify approval waits for the code host. The approval must not bring AWS back.
+    original_access = main.project_access
+
+    async def access_while_aws_is_destroyed(row):
+        db.run('''UPDATE projects SET servers = '["hetzner"]', previous = NULL WHERE id = ?''', row['id'])
+        return await original_access(row)
+    monkeypatch.setattr(main, 'project_access', access_while_aws_is_destroyed)
+    assert client.post(f'/api/projects/{project}/run', json={'action': 'verify', 'cloud': 'hetzner', 'approved': True}, headers=ORIGIN).status_code == 202
+    assert servers() == ['hetzner'], 'the approval wrote back the list it read before the destroy'
+    monkeypatch.setattr(main, 'project_access', original_access)
+
+    # The other way round: a switch to GCP is approved while a report's body is being read. The report keeps GCP.
+    original_read = main.read_json
+
+    async def read_while_gcp_is_approved(request):
+        db.run('''UPDATE projects SET servers = '["gcp", "hetzner"]' WHERE id = ?''', project)
+        return await original_read(request)
+    monkeypatch.setattr(main, 'read_json', read_while_gcp_is_approved)
+    reported = client.post('/api/report', json={'event': 'deployed', 'cloud': 'hetzner', 'requestId': approved_run(project, 'deploy', 'hetzner', at=main.now_ms() + 1)},
+                           headers={'Authorization': f"Bearer {created['reportToken']}"}).json()
+    assert reported['applied'] is True
+    assert servers() == ['gcp', 'hetzner'], 'the report wrote back the list it read before the approval'
