@@ -993,13 +993,26 @@ async def command(project_id: str, request: Request, session=Session):
         return ruled
 
 
-QUESTION = re.compile(r"\?\s*$|^\s*(why|how|what|when|where|which|who|is|are|can|could|should|would|does|do|did|explain|tell me)\b", re.IGNORECASE)
+# A plain command is only these words: an action, a cloud and a little filler ("please switch to gcp", "check aws
+# connection", "roll back"). Anything more ("show me the failed deploy logs", "why did the deploy fail?") goes to the
+# model, since the keyword rules would read an incidental "deploy" as a deploy.
+COMMAND_WORDS = {
+    'deploy', 'ship', 'launch', 'release', 'update', 'redeploy', 'switch', 'move', 'migrate', 'hop', 'roll', 'rollback', 'back', 'undo', 'revert',
+    'destroy', 'delete', 'remove', 'tear', 'teardown', 'down', 'refresh', 'report', 'cost', 'costs', 'spend', 'credits', 'bill', 'check', 'verify',
+    'test', 'plan', 'connection', 'access', 'aws', 'amazon', 'gcp', 'google', 'digitalocean', 'hetzner', 'hostinger',
+    'please', 'now', 'to', 'on', 'from', 'the', 'it', 'app', 'my', 'this', 'again', 'a', 'cloud', 'server',
+}
+
+
+def plain_command(text):
+    words = re.findall(r"[a-z]+", text.lower())
+    return 0 < len(words) <= 8 and not re.search(r'[?]', text) and all(word in COMMAND_WORDS for word in words)
 
 
 def needs_model(text, ruled):
-    """The model is used only when the rules cannot answer: a question (which the keyword rules would misread, as in
-    "why did the deploy fail?"), or a request they could not turn into a proposal."""
-    return 'reply' in ruled or bool(QUESTION.search(text))
+    """The model is used only when the rules cannot answer for sure: the request is more than a plain command, or the
+    rules could not turn it into a proposal."""
+    return 'reply' in ruled or not plain_command(text)
 
 
 # Events that change which servers exist: the approval ('requested') and the pipeline's reports.

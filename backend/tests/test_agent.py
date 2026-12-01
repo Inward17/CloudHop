@@ -340,15 +340,19 @@ def test_gemini_goes_to_its_own_address_and_accepts_prefixed_model_names(web, fa
 
 def test_clear_commands_use_the_rules_and_only_questions_or_unclear_requests_use_the_model(web, monkeypatch):
     project_id = project(web, ['gcp'])
-    fake = claude(monkeypatch, says('The log shows a quota error.'), says('GCP is already the cheapest you have connected.'))
-    for command in ('deploy to gcp', 'check gcp', 'plan on gcp', 'refresh costs gcp'):
+    fake = claude(monkeypatch, says('The log shows a quota error.'), says('Here is the failed step.'), says('The build ran out of memory.'),
+                  says('GCP is already the cheapest you have connected.'))
+    for command in ('deploy to gcp', 'please deploy it to gcp', 'check gcp connection', 'plan on gcp', 'refresh costs gcp'):
         assert 'action' in ask(web, project_id, command), command
-    assert fake.requests == [], 'a clear command never calls the model'
+    assert fake.requests == [], 'a plain command never calls the model'
     assert ask(web, project_id, 'why did the deploy fail?') == {'reply': 'The log shows a quota error.'}, 'a question goes to the model'
+    # They mention "deploy" but ask for logs and an explanation, not a deploy.
+    assert ask(web, project_id, 'show me the failed deploy logs') == {'reply': 'Here is the failed step.'}
+    assert ask(web, project_id, 'please explain why the deploy failed') == {'reply': 'The build ran out of memory.'}
     assert ask(web, project_id, 'put it somewhere cheaper') == {'reply': 'GCP is already the cheapest you have connected.'}, 'so does what the rules do not understand'
-    assert len(fake.requests) == 2
+    assert len(fake.requests) == 4
 
     # Without any model key, the rules answer everything, questions included.
     monkeypatch.delenv('ANTHROPIC_API_KEY')
     assert ask(web, project_id, 'put it somewhere cheaper')['reply'].startswith('Try "deploy to aws"')
-    assert len(fake.requests) == 2
+    assert len(fake.requests) == 4
