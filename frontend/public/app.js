@@ -513,7 +513,7 @@ function renderGate(denied = false) {
     });
     parts.push(form);
   }
-  if (!methods.github && !methods.adminToken) parts.push(notice('No sign-in method is set up. Configure GitHub sign-in or ADMIN_TOKEN on the backend. See README.'));
+  if (!methods.github && !methods.adminToken) parts.push(notice('No sign-in method is set up. Configure GitHub sign-in or ADMIN_TOKEN on the backend. See docs/setup.md.'));
   const point = (iconName, line) => el('li', {}, icon(iconName, 19), line);
   root.replaceChildren(el('div', { className: 'gate' },
     el('section', { className: 'gate-art' }, brand('#'),
@@ -866,7 +866,7 @@ function addAccountDialog() {
         el('div', { className: 'row' }, el('div', { className: 'icon-box ok' }, icon('github', 18)), el('div', { className: 'grow' }, text('h3', 'GitHub App, recommended'), text('p', 'Pick repos on GitHub. Cloudhop keeps only an installation id and gets a fresh 1-hour token each time.', 'muted small'))),
         methods.githubApp
           ? el('div', {}, el('button', { type: 'button', className: 'github', onclick: () => { location.href = '/api/github/install'; } }, icon('github', 16), 'Install on GitHub'))
-          : notice('The GitHub App is not configured on the backend yet. README explains the settings.', 'info')),
+          : notice('The GitHub App is not configured on the backend yet. docs/setup.md explains the settings.', 'info')),
       text('h3', 'Or a personal token, for testing'),
       accountForm('github_token', [token('Fine-grained, limited to your repos, with read and write on Contents, Pull requests, Actions and Workflows (and Pages, for moves to GitHub Pages).')], 'Save GitHub token', 'GitHub token saved, encrypted.')),
     gitlab: el('div', { className: 'stack' },

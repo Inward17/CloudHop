@@ -22,7 +22,7 @@ Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Run it locally
 
-See **Run locally** in the [README](README.md). In short:
+See **Run locally** in [docs/setup.md](docs/setup.md). In short:
 
 ```bash
 cd backend && python -m venv .venv && .venv/bin/pip install -e ".[dev]"
