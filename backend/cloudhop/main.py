@@ -341,13 +341,16 @@ async def receive_report(request: Request):
         db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'report_ignored',
                json.dumps({'event': 'report_ignored', 'reported': body['event'], 'cloud': body['cloud'], 'reason': reason}))
         return {'ok': True, 'applied': False, 'reason': reason}
-    following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
-    servers = next_servers(billed_servers(row), body)
-    db.batch([
-        ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw)),
-        ('UPDATE projects SET active = ?, previous = ?, url = ?, servers = ? WHERE id = ?',
-         (following['active'], following['previous'], following['url'], json.dumps(servers), row['id'])),
-    ])
+    # The row read above is from before this request's body was read; an approval may have changed it since. Read it
+    # again and write under the lock, so a change made meanwhile is built on, not overwritten.
+    with db.locked():
+        row = db.one('SELECT * FROM projects WHERE id = ?', row['id'])
+        following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
+        db.batch([
+            ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw)),
+            ('UPDATE projects SET active = ?, previous = ?, url = ?, servers = ? WHERE id = ?',
+             (following['active'], following['previous'], following['url'], json.dumps(next_servers(billed_servers(row), body)), row['id'])),
+        ])
     return {'ok': True, 'applied': True}
 
 
@@ -963,10 +966,14 @@ async def run_action(project_id: str, request: Request, session=Session):
         raise
     # Audit trail: who approved what, shown in the project's history. The same write counts the server the run may create.
     requested = {'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}
-    db.batch([
-        ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), 'requested', json.dumps(requested))),
-        ('UPDATE projects SET servers = ? WHERE id = ?', (json.dumps(next_servers(billed_servers(row), requested)), row['id'])),
-    ])
+    # `row` is from before the awaits above, and a report (a destroy, say) may have changed the list since: read it again
+    # under the lock so that change is kept.
+    with db.locked():
+        fresh = db.one('SELECT * FROM projects WHERE id = ?', row['id'])
+        db.batch([
+            ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), 'requested', json.dumps(requested))),
+            ('UPDATE projects SET servers = ? WHERE id = ?', (json.dumps(next_servers(billed_servers(fresh), requested)), row['id'])),
+        ])
     return {'started': True, 'requestId': request_id}
 
 
