@@ -1,5 +1,5 @@
 # Publishes the demo (real dashboard, sample data, no backend) to GitHub Pages at /CloudHop/demo/.
-# The real app is a separate FastAPI server; see README.
+# The real app is a separate FastAPI server; see docs/setup.md.
 name: Demo
 
 on:

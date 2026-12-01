@@ -1,7 +1,7 @@
 """Cloudhop API: FastAPI on one server, with SQLite and a 5-minute background job for uptime checks.
 
 Run locally: uvicorn cloudhop.main:app --port 8787 (from backend/). Settings come from the
-environment, or from backend/.env for local use. See README.
+environment, or from backend/.env for local use. See docs/setup.md.
 """
 import asyncio
 import ipaddress
@@ -290,9 +290,9 @@ async def unexpected(_request, error):
 async def settings_check(request, call_next):
     if request.url.path.startswith('/api/'):
         if not (env.get('ENCRYPTION_KEY') and env.get('PUBLIC_URL')):
-            return JSONResponse({'error': 'Server is missing ENCRYPTION_KEY or PUBLIC_URL. See README.'}, status_code=500)
+            return JSONResponse({'error': 'Server is missing ENCRYPTION_KEY or PUBLIC_URL. See docs/setup.md.'}, status_code=500)
         if len(env['ENCRYPTION_KEY']) < 32:
-            return JSONResponse({'error': 'ENCRYPTION_KEY is too short. Use 32 random bytes, for example: openssl rand -hex 32. See README.'}, status_code=500)
+            return JSONResponse({'error': 'ENCRYPTION_KEY is too short. Use 32 random bytes, for example: openssl rand -hex 32. See docs/setup.md.'}, status_code=500)
         # Bodies are read whole, so their size is capped before reading. The pipeline's report is small.
         limit = MAX_REPORT_BODY if request.url.path == '/api/report' else MAX_BODY
         length = request.headers.get('content-length')
@@ -502,7 +502,7 @@ def end_other_sessions(session=Session):
 @app.get('/api/github/install')
 def github_install(_session=Session):
     if not login_methods(env)['githubApp']:
-        raise RepoError(404, 'GitHub App is not set up. See README.')
+        raise RepoError(404, 'GitHub App is not set up. See docs/setup.md.')
     return redirect(f"https://github.com/apps/{quote(env['GITHUB_APP_SLUG'], safe='')}/installations/new")
 
 
