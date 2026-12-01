@@ -80,7 +80,7 @@ def project(web, clouds=()):
     return project_id
 
 
-def ask(web, project_id, text='please ship it'):
+def ask(web, project_id, text='can you ship it?'):  # A question, so it goes to the model; plain commands do not.
     return web.post(f'/api/projects/{project_id}/command', json={'text': text}, headers=ORIGIN).json()
 
 
@@ -131,14 +131,14 @@ def test_unknown_tool_is_rejected(web, monkeypatch):
 def test_falls_back_to_keyword_rules(web, monkeypatch, failure):
     project_id = project(web, ['gcp'])
     claude(monkeypatch, failure)
-    assert ask(web, project_id, 'deploy to gcp')['action'] == 'deploy'
+    assert ask(web, project_id, 'can you deploy to gcp?')['action'] == 'deploy'
 
 
 def test_no_key_uses_keyword_rules_without_calling_the_model(web, monkeypatch):
     project_id = project(web, ['gcp'])
     monkeypatch.delenv('ANTHROPIC_API_KEY')
     fake = claude(monkeypatch)
-    assert ask(web, project_id, 'deploy to gcp')['action'] == 'deploy'
+    assert ask(web, project_id, 'can you deploy to gcp?')['action'] == 'deploy'
     assert fake.requests == []
 
 
@@ -161,11 +161,11 @@ def test_run_log_is_limited_to_this_projects_runs(web, monkeypatch):
 def test_step_and_hourly_limits(web, monkeypatch):
     project_id = project(web, ['gcp'])
     fake = claude(monkeypatch, *[tool('recent_activity') for _ in range(agent.MAX_TURNS)])
-    assert 'action' in ask(web, project_id, 'deploy to gcp')
+    assert 'action' in ask(web, project_id, 'can you deploy to gcp?')
     assert len(fake.requests) == agent.MAX_TURNS
     monkeypatch.setattr(agent, 'HOURLY_LIMIT', 1)
     fake = claude(monkeypatch, says('never'))
-    assert 'action' in ask(web, project_id, 'deploy to gcp')
+    assert 'action' in ask(web, project_id, 'can you deploy to gcp?')
     assert fake.requests == []
 
 
@@ -236,7 +236,7 @@ def test_rejected_own_key_says_so_and_never_uses_cloudhops(web, monkeypatch):
     _fake, keys = install_byok(monkeypatch, status_error(401))
     save_key(web)
     keys.clear()
-    assert 'rejected your Claude API key' in ask(web, project_id, 'deploy to gcp')['reply']
+    assert 'rejected your Claude API key' in ask(web, project_id, 'can you deploy to gcp?')['reply']
     assert keys == [USER_KEY]
 
 
@@ -316,8 +316,8 @@ def test_rejected_provider_key_is_reported_and_outage_falls_back(web, fake_hosts
     project_id = project(web, ['gcp'])
     hosts_with(fake_hosts, steps=[httpx.Response(401, json={}), httpx.Response(500, json={})])
     save_openai(web)
-    assert 'rejected your API key' in ask(web, project_id, 'deploy to gcp')['reply']
-    assert ask(web, project_id, 'deploy to gcp')['action'] == 'deploy'
+    assert 'rejected your API key' in ask(web, project_id, 'can you deploy to gcp?')['reply']
+    assert ask(web, project_id, 'can you deploy to gcp?')['action'] == 'deploy'
 
 
 def test_explain_with_another_provider_cannot_propose(web, fake_hosts):
@@ -336,3 +336,19 @@ def test_gemini_goes_to_its_own_address_and_accepts_prefixed_model_names(web, fa
     assert web.post('/api/accounts', json={'kind': 'gemini', 'token': 'gemini-key-0123456789abc', 'model': 'gem-1'}, headers=ORIGIN).status_code == 201
     assert ask(web, project_id) == {'reply': 'Hi.'}
     assert 'generativelanguage.googleapis.com' in chat_calls(hosts)[0]['url']
+
+
+def test_clear_commands_use_the_rules_and_only_questions_or_unclear_requests_use_the_model(web, monkeypatch):
+    project_id = project(web, ['gcp'])
+    fake = claude(monkeypatch, says('The log shows a quota error.'), says('GCP is already the cheapest you have connected.'))
+    for command in ('deploy to gcp', 'check gcp', 'plan on gcp', 'refresh costs gcp'):
+        assert 'action' in ask(web, project_id, command), command
+    assert fake.requests == [], 'a clear command never calls the model'
+    assert ask(web, project_id, 'why did the deploy fail?') == {'reply': 'The log shows a quota error.'}, 'a question goes to the model'
+    assert ask(web, project_id, 'put it somewhere cheaper') == {'reply': 'GCP is already the cheapest you have connected.'}, 'so does what the rules do not understand'
+    assert len(fake.requests) == 2
+
+    # Without any model key, the rules answer everything, questions included.
+    monkeypatch.delenv('ANTHROPIC_API_KEY')
+    assert ask(web, project_id, 'put it somewhere cheaper')['reply'].startswith('Try "deploy to aws"')
+    assert len(fake.requests) == 2

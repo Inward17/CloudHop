@@ -976,17 +976,30 @@ async def command(project_id: str, request: Request, session=Session):
     row = get_row('projects', project_id, session['user']['id'])
     project = {**public_project(row), 'servers': billed_servers(row)}
     text = str(body.get('text') or '').strip()[:2000]
+    # Rules first: a clear command ("switch to gcp") becomes a proposal without a model call, so it costs nothing and
+    # answers at once. The model is only for questions and for what the rules cannot turn into a proposal.
+    ruled = proposal_for(text, project)
+    if not text or not needs_model(text, ruled):
+        return ruled
     llm = user_llm(session['user']['id'])
-    if not (llm or agent.enabled()) or not text:
-        return proposal_for(text, project)
+    if not (llm or agent.enabled()):
+        return ruled
     try:
         mcp, _notes = await user_mcp_tools(session['user']['id'])
         return await agent.respond(text, project, lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], llm=llm, mcp=mcp)
     except agent.KeyRejected as error:
         return {'reply': str(error)}
     except agent.AgentError:
-        # Keyword rules still handle the common commands.
-        return proposal_for(text, project)
+        return ruled
+
+
+QUESTION = re.compile(r"\?\s*$|^\s*(why|how|what|when|where|which|who|is|are|can|could|should|would|does|do|did|explain|tell me)\b", re.IGNORECASE)
+
+
+def needs_model(text, ruled):
+    """The model is used only when the rules cannot answer: a question (which the keyword rules would misread, as in
+    "why did the deploy fail?"), or a request they could not turn into a proposal."""
+    return 'reply' in ruled or bool(QUESTION.search(text))
 
 
 # Events that change which servers exist: the approval ('requested') and the pipeline's reports.
