@@ -976,17 +976,43 @@ async def command(project_id: str, request: Request, session=Session):
     row = get_row('projects', project_id, session['user']['id'])
     project = {**public_project(row), 'servers': billed_servers(row)}
     text = str(body.get('text') or '').strip()[:2000]
+    # Rules first: a clear command ("switch to gcp") becomes a proposal without a model call, so it costs nothing and
+    # answers at once. The model is only for questions and for what the rules cannot turn into a proposal.
+    ruled = proposal_for(text, project)
+    if not text or not needs_model(text, ruled):
+        return ruled
     llm = user_llm(session['user']['id'])
-    if not (llm or agent.enabled()) or not text:
-        return proposal_for(text, project)
+    if not (llm or agent.enabled()):
+        return ruled
     try:
         mcp, _notes = await user_mcp_tools(session['user']['id'])
         return await agent.respond(text, project, lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], llm=llm, mcp=mcp)
     except agent.KeyRejected as error:
         return {'reply': str(error)}
     except agent.AgentError:
-        # Keyword rules still handle the common commands.
-        return proposal_for(text, project)
+        return ruled
+
+
+# A plain command is only these words: an action, a cloud and a little filler ("please switch to gcp", "check aws
+# connection", "roll back"). Anything more ("show me the failed deploy logs", "why did the deploy fail?") goes to the
+# model, since the keyword rules would read an incidental "deploy" as a deploy.
+COMMAND_WORDS = {
+    'deploy', 'ship', 'launch', 'release', 'update', 'redeploy', 'switch', 'move', 'migrate', 'hop', 'roll', 'rollback', 'back', 'undo', 'revert',
+    'destroy', 'delete', 'remove', 'tear', 'teardown', 'down', 'refresh', 'report', 'cost', 'costs', 'spend', 'credits', 'bill', 'check', 'verify',
+    'test', 'plan', 'connection', 'access', 'aws', 'amazon', 'gcp', 'google', 'digitalocean', 'hetzner', 'hostinger',
+    'please', 'now', 'to', 'on', 'from', 'the', 'it', 'app', 'my', 'this', 'again', 'a', 'cloud', 'server',
+}
+
+
+def plain_command(text):
+    words = re.findall(r"[a-z]+", text.lower())
+    return 0 < len(words) <= 8 and not re.search(r'[?]', text) and all(word in COMMAND_WORDS for word in words)
+
+
+def needs_model(text, ruled):
+    """The model is used only when the rules cannot answer for sure: the request is more than a plain command, or the
+    rules could not turn it into a proposal."""
+    return 'reply' in ruled or not plain_command(text)
 
 
 # Events that change which servers exist: the approval ('requested') and the pipeline's reports.
