@@ -1,7 +1,7 @@
 """Cloudhop API: FastAPI on one server, with SQLite and a 5-minute background job for uptime checks.
 
 Run locally: uvicorn cloudhop.main:app --port 8787 (from backend/). Settings come from the
-environment, or from backend/.env for local use. See README.
+environment, or from backend/.env for local use. See docs/setup.md.
 """
 import asyncio
 import ipaddress
@@ -18,13 +18,13 @@ from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
-from . import agent, db, net
+from . import agent, db, mcp_client, mcp_server, net
 from .analyze import analyze_files
-from .auth import (INSTALL_COOKIE, SESSION_COOKIE, STATE_COOKIE, admin_login, allowed_login, check_origin, check_state, clear_cookie, cookie,
+from .auth import (INSTALL_COOKIE, SESSION_COOKIE, STATE_COOKIE, _origin as auth_origin, admin_login, allowed_login, check_origin, check_state, clear_cookie, cookie,
                    create_session, current_session, end_session, exchange_code, github_as_user, github_authorize, login_methods, read_cookie,
                    redirect, upsert_github_user, with_cookies)
 from .errors import RepoError
@@ -45,6 +45,8 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 DAY = 24 * 3600 * 1000
 ACTIONS = {'verify', 'plan', 'deploy', 'switch', 'rollback', 'destroy', 'report'}
 # Reports that move the active-cloud pointer, and the approved action each must belong to.
+# Reports older than this are deleted by the background job.
+REPORT_DAYS = 365
 STATE_EVENTS = {'deployed': 'deploy', 'switched': 'switch', 'switch_failed': 'switch', 'rolled_back': 'rollback', 'destroyed': 'destroy'}
 # A new run takes a moment to appear in the code host's run list. Within this window the reservation alone blocks a second start.
 RESERVE_MS = 120_000
@@ -197,7 +199,7 @@ ACCOUNT_SECRETS = {'github_token': _token, 'gitlab_token': _token, 'bitbucket_to
 PLATFORM_KINDS = set(PLATFORMS)
 
 SECRET_PLACES = {
-    'github': 'repo Settings > Secrets and variables > Actions',
+    'github': 'repo Settings > Environments > cloudhop > Environment secrets (not repository secrets, which any branch can read)',
     'gitlab': 'project Settings > CI/CD > Variables, marked masked',
     'bitbucket': 'repository settings > Repository variables, marked secured. Pipelines must be enabled there too',
     'azure': 'the cloudhop pipeline > Edit > Variables, marked secret',
@@ -214,6 +216,9 @@ def install_description(provider, notes):
         lines += ['', 'Cloud access is limited to the `cloudhop` GitHub environment, which only the default branch may use. Add required reviewers to it for a second approval on every run.']
     if provider == 'gitlab':
         lines += ['', 'Cloud access is limited to pipelines on the default branch. Protect that branch.']
+    if provider == 'bitbucket':
+        lines += ['', '**Warning:** Bitbucket cloud access and repository variables are available to pipelines on every branch. '
+                  'Only give write access to this repository to people you trust with your cloud account.']
     if provider == 'azure':
         lines += ['', 'Create a service connection named `cloudhop` that uses workload identity federation, then add its id as pipeline variable CLOUDHOP_SERVICE_CONNECTION_ID.']
     if notes:
@@ -256,7 +261,7 @@ async def scheduled(when_ms=None):
         if isinstance(result, Exception):
             log.warning('scheduled job: %s', result)
     db.run('DELETE FROM checks WHERE at < ?', now_ms() - 7 * DAY)
-    db.run('DELETE FROM reports WHERE at < ?', now_ms() - 365 * DAY)
+    db.run('DELETE FROM reports WHERE at < ?', now_ms() - REPORT_DAYS * DAY)
     db.run('DELETE FROM sessions WHERE expires_at < ?', now_ms())
 
 
@@ -321,9 +326,9 @@ async def unexpected(_request, error):
 async def settings_check(request, call_next):
     if request.url.path.startswith('/api/'):
         if not (env.get('ENCRYPTION_KEY') and env.get('PUBLIC_URL')):
-            return JSONResponse({'error': 'Server is missing ENCRYPTION_KEY or PUBLIC_URL. See README.'}, status_code=500)
+            return JSONResponse({'error': 'Server is missing ENCRYPTION_KEY or PUBLIC_URL. See docs/setup.md.'}, status_code=500)
         if len(env['ENCRYPTION_KEY']) < 32:
-            return JSONResponse({'error': 'ENCRYPTION_KEY is too short. Use 32 random bytes, for example: openssl rand -hex 32. See README.'}, status_code=500)
+            return JSONResponse({'error': 'ENCRYPTION_KEY is too short. Use 32 random bytes, for example: openssl rand -hex 32. See docs/setup.md.'}, status_code=500)
         # Bodies are read whole, so their size is capped before reading. The pipeline's report is small.
         limit = MAX_REPORT_BODY if request.url.path == '/api/report' else MAX_BODY
         length = request.headers.get('content-length')
@@ -372,11 +377,16 @@ async def receive_report(request: Request):
         db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'report_ignored',
                json.dumps({'event': 'report_ignored', 'reported': body['event'], 'cloud': body['cloud'], 'reason': reason}))
         return {'ok': True, 'applied': False, 'reason': reason}
-    following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
-    db.batch([
-        ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw)),
-        ('UPDATE projects SET active = ?, previous = ?, url = ? WHERE id = ?', (following['active'], following['previous'], following['url'], row['id'])),
-    ])
+    # The row read above is from before this request's body was read; an approval may have changed it since. Read it
+    # again and write under the lock, so a change made meanwhile is built on, not overwritten.
+    with db.locked():
+        row = db.one('SELECT * FROM projects WHERE id = ?', row['id'])
+        following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
+        db.batch([
+            ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw)),
+            ('UPDATE projects SET active = ?, previous = ?, url = ?, servers = ? WHERE id = ?',
+             (following['active'], following['previous'], following['url'], json.dumps(next_servers(billed_servers(row), body)), row['id'])),
+        ])
     return {'ok': True, 'applied': True}
 
 
@@ -389,6 +399,9 @@ def report_rejection(project_id, body):
     expected_cloud = run['source'] if body['event'] == 'switch_failed' else run['cloud']
     if run['action'] != STATE_EVENTS[body['event']] or body['cloud'] != expected_cloud:
         return 'The report does not match the approved action.'
+    # 'from' becomes the project's previous cloud (the rollback target), so it must be the source this run was approved with.
+    if body['event'] in ('switched', 'rolled_back') and body.get('from') != run['source']:
+        return 'The report does not match the approved source.'
     if db.one('SELECT 1 FROM runs WHERE project_id = ? AND at > ?', project_id, run['at']):
         return 'A newer action was approved since this run started.'
     if not db.run("UPDATE runs SET status = 'reported' WHERE id = ? AND status = 'requested'", run['id']):
@@ -516,6 +529,7 @@ async def delete_profile(request: Request, session=Session):
         ('DELETE FROM projects WHERE user_id = ?', (user_id,)),
         ('DELETE FROM accounts WHERE user_id = ?', (user_id,)),
         ('DELETE FROM sessions WHERE user_id = ?', (user_id,)),
+        ('DELETE FROM mcp_tokens WHERE user_id = ?', (user_id,)),
         ('DELETE FROM users WHERE id = ?', (user_id,)),
     ])
     return json_ok({'ok': True}, cookies=[cookie(env, SESSION_COOKIE, '', 0)])
@@ -530,7 +544,7 @@ def end_other_sessions(session=Session):
 @app.get('/api/github/install')
 def github_install(_session=Session):
     if not login_methods(env)['githubApp']:
-        raise RepoError(404, 'GitHub App is not set up. See README.')
+        raise RepoError(404, 'GitHub App is not set up. See docs/setup.md.')
     return redirect(f"https://github.com/apps/{quote(env['GITHUB_APP_SLUG'], safe='')}/installations/new")
 
 
@@ -693,6 +707,21 @@ async def create_account(request: Request, session=Session):
         name = 'Claude' if kind == 'anthropic' else agent.COMPATIBLE[kind]['name']
         label = f'{name} key ending {token[-4:]}'
         secret = encrypt(token, env['ENCRYPTION_KEY'], account_id)
+    elif kind == 'mcp':
+        # An outside MCP server for the agent: its address, and a token only if the server needs one.
+        address = mcp_client.check_address(body.get('url'))
+        token = str(body.get('token') or '').strip() or None
+        if token and len(token) > 4000:
+            raise RepoError(400, 'That token is too long')
+        server = mcp_client.Server(address, token)
+        try:
+            hello = await server.connect()
+            tools = await server.tools()
+        except RepoError as error:
+            raise RepoError(400, f'Could not use that MCP server: {error.message}') from error
+        data = {'url': address, 'tools': len(tools), 'readOnlyTools': sum(1 for tool in tools if tool['readOnly'] and not tool['openWorld'])}
+        label = str((hello.get('serverInfo') or {}).get('title') or (hello.get('serverInfo') or {}).get('name') or address)[:60]
+        secret = encrypt(token, env['ENCRYPTION_KEY'], account_id) if token else None
     elif kind in CLOUDS:
         if not validate_cloud_input(kind, body):
             raise RepoError(400, 'Check the account details and region')
@@ -744,6 +773,13 @@ async def account_access(account_id: str, session=Session):
         return cloud_access(public_account(account), projects, [{**json.loads(row['data']), 'projectId': row['project_id'], 'at': row['at']} for row in reports])
     if account['kind'] in agent.LLM_KINDS:
         return agent.key_access(account['kind'])
+    if account['kind'] == 'mcp':
+        server = mcp_server_for(account)
+        await server.connect()
+        tools = await server.tools()
+        return {'kind': 'mcp',
+                'scopes': [mcp_scope(tool) for tool in tools],
+                'note': 'The agent may call only tools this server marks read-only, and treats what they return as data, never instructions. Remove the account to stop it.'}
     if account['kind'] in PLATFORM_KINDS:
         return await PLATFORMS[account['kind']].access(decrypt_with_env(env, account['secret_enc'], account['id']))
     access = await ADAPTERS[provider_of(account['kind'])].access(await credentials_for(env, account), account, env)
@@ -780,7 +816,8 @@ async def create_project(request: Request, session=Session):
     project_id = str(uuid.uuid4())
     report_token = random_token()
     kind = 'platform' if body.get('kind') == 'platform' else 'cloud'
-    db.run('INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    # A new project has no servers yet; reports add them as they are applied.
+    db.run("INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at, servers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]')",
            project_id, user_id, provider, name, account['id'], sha256(report_token), kind, now_ms())
     # Shown once. Only its hash is stored.
     return {'id': project_id, 'repo': name, 'reportToken': report_token}
@@ -968,9 +1005,16 @@ async def run_action(project_id: str, request: Request, session=Session):
     except Exception:
         db.run("UPDATE runs SET status = 'failed' WHERE id = ?", request_id)
         raise
-    # Audit trail: who approved what, shown in the project's history.
-    db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'requested',
-           json.dumps({'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}))
+    # Audit trail: who approved what, shown in the project's history. The same write counts the server the run may create.
+    requested = {'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}
+    # `row` is from before the awaits above, and a report (a destroy, say) may have changed the list since: read it again
+    # under the lock so that change is kept.
+    with db.locked():
+        fresh = db.one('SELECT * FROM projects WHERE id = ?', row['id'])
+        db.batch([
+            ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), 'requested', json.dumps(requested))),
+            ('UPDATE projects SET servers = ? WHERE id = ?', (json.dumps(next_servers(billed_servers(fresh), requested)), row['id'])),
+        ])
     return {'started': True, 'requestId': request_id}
 
 
@@ -978,18 +1022,82 @@ async def run_action(project_id: str, request: Request, session=Session):
 async def command(project_id: str, request: Request, session=Session):
     body = await read_json(request)
     row = get_row('projects', project_id, session['user']['id'])
-    project = public_project(row)
+    project = {**public_project(row), 'servers': billed_servers(row)}
     text = str(body.get('text') or '').strip()[:2000]
+    # Rules first: a clear command ("switch to gcp") becomes a proposal without a model call, so it costs nothing and
+    # answers at once. The model is only for questions and for what the rules cannot turn into a proposal.
+    ruled = proposal_for(text, project)
+    if not text or not needs_model(text, ruled):
+        return ruled
     llm = user_llm(session['user']['id'])
-    if not (llm or agent.enabled()) or not text:
-        return proposal_for(text, project)
+    if not (llm or agent.enabled()):
+        return ruled
     try:
-        return await agent.respond(text, project, lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], llm=llm)
+        mcp, _notes = await user_mcp_tools(session['user']['id'])
+        return await agent.respond(text, project, lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], llm=llm, mcp=mcp)
     except agent.KeyRejected as error:
         return {'reply': str(error)}
     except agent.AgentError:
-        # Keyword rules still handle the common commands.
-        return proposal_for(text, project)
+        return ruled
+
+
+# A plain command is only these words: an action, a cloud and a little filler ("please switch to gcp", "check aws
+# connection", "roll back"). Anything more ("show me the failed deploy logs", "why did the deploy fail?") goes to the
+# model, since the keyword rules would read an incidental "deploy" as a deploy.
+COMMAND_WORDS = {
+    'deploy', 'ship', 'launch', 'release', 'update', 'redeploy', 'switch', 'move', 'migrate', 'hop', 'roll', 'rollback', 'back', 'undo', 'revert',
+    'destroy', 'delete', 'remove', 'tear', 'teardown', 'down', 'refresh', 'report', 'cost', 'costs', 'spend', 'credits', 'bill', 'check', 'verify',
+    'test', 'plan', 'connection', 'access', 'aws', 'amazon', 'gcp', 'google', 'digitalocean', 'hetzner', 'hostinger',
+    'please', 'now', 'to', 'on', 'from', 'the', 'it', 'app', 'my', 'this', 'again', 'a', 'cloud', 'server',
+}
+
+
+def plain_command(text):
+    words = re.findall(r"[a-z]+", text.lower())
+    return 0 < len(words) <= 8 and not re.search(r'[?]', text) and all(word in COMMAND_WORDS for word in words)
+
+
+def needs_model(text, ruled):
+    """The model is used only when the rules cannot answer for sure: the request is more than a plain command, or the
+    rules could not turn it into a proposal."""
+    return 'reply' in ruled or not plain_command(text)
+
+
+# Events that change which servers exist: the approval ('requested') and the pipeline's reports.
+SERVER_EVENTS = ('requested', *STATE_EVENTS)
+
+
+def next_servers(servers, event):
+    """The billed servers after one event. A run can create its server and then fail without reporting, so an approved
+    deploy or switch counts its target at once ('requested'); the estimate can then run high after a failed run, never
+    low. Reports add what they name (a switch keeps the old server as standby), and a destroy removes its cloud."""
+    if servers is None:
+        return None
+    servers = set(servers)
+    if event['event'] == 'requested':
+        if event.get('action') in ('deploy', 'switch'):
+            servers.add(event.get('cloud'))
+    elif event['event'] == 'destroyed':
+        servers.discard(event.get('cloud'))
+    elif event['event'] != 'switch_failed':  # A failed switch's target was counted when it was approved.
+        servers.update(cloud for cloud in (event.get('cloud'), event.get('from')) if cloud in CLOUDS)
+    return sorted(cloud for cloud in servers if cloud in CLOUDS)
+
+
+def billed_servers(row):
+    """Clouds where this project still has a server, kept on the project as each report is applied, so deleting old
+    reports cannot lose one. After two switches three can be billed, which active/previous alone would miss. A project
+    saved before this was kept gets it from its reports once; if those may already be trimmed (older than the
+    retention), it is unknown (None)."""
+    if row.get('servers') is not None:
+        return json.loads(row['servers'])
+    if row['created_at'] < now_ms() - REPORT_DAYS * DAY:
+        return None
+    servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud})
+    for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(SERVER_EVENTS))}) ORDER BY at, id",
+                         row['id'], *SERVER_EVENTS):
+        servers = next_servers(servers, {**json.loads(report['data']), 'event': report['event']})
+    return servers
 
 
 def llm_accounts(user_id):
@@ -1000,6 +1108,30 @@ def user_llm(user_id):
     """The user's own model key as {kind, key, model}, or None to use Cloudhop's."""
     row = next(iter(llm_accounts(user_id)), None)
     return {'kind': row['kind'], 'key': decrypt_with_env(env, row['secret_enc'], row['id']), 'model': json.loads(row['data']).get('model')} if row else None
+
+
+def mcp_scope(tool):
+    """One tool of an outside MCP server as the access view lists it, with why it is not offered."""
+    if not tool['readOnly']:
+        return {'name': tool['name'], 'offered': False, 'detail': 'Not offered: not marked read-only'}
+    if tool.get('openWorld', True):
+        return {'name': tool['name'], 'offered': False, 'detail': 'Not offered: may reach the open internet (openWorldHint is not false)'}
+    if mcp_client.schema(tool['inputSchema']) is None:
+        return {'name': tool['name'], 'offered': False, 'detail': 'Not offered: its arguments use a schema Cloudhop cannot check'}
+    return {'name': tool['name'], 'offered': True, 'detail': 'Agent may use it (read-only)'}
+
+
+def mcp_server_for(row):
+    secret = decrypt_with_env(env, row['secret_enc'], row['id']) if row['secret_enc'] else None
+    return mcp_client.Server(json.loads(row['data'])['url'], secret)
+
+
+async def user_mcp_tools(user_id):
+    """Read-only tools from the user's own MCP servers for the agent, and notes on servers that could not be reached."""
+    rows = db.all("SELECT * FROM accounts WHERE user_id = ? AND kind = 'mcp' ORDER BY created_at", user_id)
+    if not rows:
+        return [], []
+    return await mcp_client.agent_tools([(row['id'], row['label'], mcp_server_for(row)) for row in rows])
 
 
 def recent_activity(project_id):
@@ -1020,7 +1152,8 @@ async def explain(project_id: str, request: Request, session=Session):
         raise RepoError(400, 'Unknown run')
     what = f'Pipeline run {run_id} failed. Read its log and explain why.' if run_id else "This project's latest platform move stopped or failed. Check recent activity and explain why."
     try:
-        return await agent.respond(what, public_project(row), lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], can_propose=False, llm=llm)
+        mcp, _notes = await user_mcp_tools(session['user']['id'])
+        return await agent.respond(what, public_project(row), lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], can_propose=False, llm=llm, mcp=mcp)
     except agent.AgentError as error:
         raise RepoError(503, str(error)) from error
 
@@ -1144,16 +1277,27 @@ async def plan_move(project_id: str, request: Request, session=Session):
     """The dry run: nothing changes on any platform until the plan is approved."""
     row = get_row('projects', project_id, session['user']['id'])
     body = await read_json(request)
-    target = body.get('to')
+    return await make_move_plan(row, session['user']['id'], body.get('to'), body.get('accountId'))
+
+
+async def make_move_plan(row, user_id, target, account_id):
+    """Plans a move and saves it as 'planned'. Shared by the dashboard and the MCP tool; approving stays in the dashboard."""
+    project_id = row['id']
+    # The dashboard shows only the newest move. A new plan on top of an unfinished one would hide its continue and retry
+    # controls, so the unfinished move has to be finished first.
+    latest = db.one('SELECT * FROM moves WHERE project_id = ? ORDER BY created_at DESC LIMIT 1', project_id)
+    if latest and latest['status'] in ('running', 'waiting', 'failed'):
+        to_name = hosting.PLATFORM_TARGETS.get(json.loads(latest['plan']).get('to'), {}).get('name', 'another platform')
+        raise RepoError(409, f'The move to {to_name} is not finished ({latest["status"]}). Continue it on the Hosting tab before planning another.')
     if target not in hosting.PLATFORM_TARGETS or not hosting.PLATFORM_TARGETS[target]['move_to']:
         raise RepoError(400, 'Moving there is not available yet')
     if hosting.PLATFORM_TARGETS[target]['account'] is None:
         # GitHub Pages publishes from the repo itself, with the project's own GitHub access.
         if row['provider'] != 'github':
             raise RepoError(400, f"{hosting.PLATFORM_TARGETS[target]['name']} needs a GitHub repo")
-        account = get_row('accounts', row['account_id'], session['user']['id'])
+        account = get_row('accounts', row['account_id'], user_id)
     else:
-        account = get_row('accounts', str(body.get('accountId') or ''), session['user']['id'])
+        account = get_row('accounts', str(account_id or ''), user_id)
         if account['kind'] != hosting.PLATFORM_TARGETS[target]['account']:
             raise RepoError(400, f"Pick a {hosting.PLATFORM_TARGETS[target]['name']} account")
     current = json.loads(row.get('hosting') or '{}').get('current')
@@ -1624,6 +1768,163 @@ async def check_domain(project_id: str, session=Session):
             break
         result['cloudflare'] = plan
     return result
+
+
+# MCP: AI assistants (Claude, Cursor and others) connect with a personal token. They read and propose; approving stays in
+# the dashboard, so a leaked token or a misled model cannot change a cloud.
+
+MCP_TOKEN_PREFIX = 'chmcp_'
+MAX_MCP_TOKENS = 10
+
+
+@app.get('/api/profile/mcp-tokens')
+def list_mcp_tokens(session=Session):
+    rows = db.all('SELECT id, name, created_at, last_used_at FROM mcp_tokens WHERE user_id = ? ORDER BY created_at DESC', session['user']['id'])
+    return {'tokens': [{'id': row['id'], 'name': row['name'], 'createdAt': row['created_at'], 'lastUsedAt': row['last_used_at']} for row in rows],
+            'url': f"{env['PUBLIC_URL']}/api/mcp"}
+
+
+@app.post('/api/profile/mcp-tokens', status_code=201)
+async def create_mcp_token(request: Request, session=Session):
+    name = str((await read_json(request)).get('name') or '').strip()[:60]
+    if not name:
+        raise RepoError(400, 'Name the token after the assistant that uses it, like Claude Desktop')
+    user_id = session['user']['id']
+    if db.one('SELECT COUNT(*) AS n FROM mcp_tokens WHERE user_id = ?', user_id)['n'] >= MAX_MCP_TOKENS:
+        raise RepoError(400, f'You have {MAX_MCP_TOKENS} MCP tokens. Revoke one you no longer use first.')
+    token = MCP_TOKEN_PREFIX + random_token()
+    token_id = str(uuid.uuid4())
+    db.run('INSERT INTO mcp_tokens (id, user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)', token_id, user_id, name, sha256(token), now_ms())
+    # Shown once. Only its hash is stored.
+    return {'id': token_id, 'name': name, 'token': token, 'url': f"{env['PUBLIC_URL']}/api/mcp"}
+
+
+@app.delete('/api/profile/mcp-tokens/{token_id}')
+def revoke_mcp_token(token_id: str, session=Session):
+    if not db.run('DELETE FROM mcp_tokens WHERE id = ? AND user_id = ?', token_id, session['user']['id']):
+        raise RepoError(404, 'Token not found')
+    return {'ok': True}
+
+
+def dashboard_link(path):
+    return f"{env['PUBLIC_URL']}/#/{path}"
+
+
+def mcp_project(user, project_id):
+    return get_row('projects', project_id, user['id'])
+
+
+async def tool_list_projects(user):
+    rows = db.all('SELECT * FROM projects WHERE user_id = ? ORDER BY created_at DESC', user['id'])
+    return {'projects': [{'id': row['id'], 'repo': row['repo'], 'kind': row.get('kind') or 'cloud', 'runsOn': row['active'], 'previous': row['previous'],
+                          'url': row['url'], 'installed': bool(row['pr_url']), 'link': dashboard_link(f"p/{row['id']}")} for row in rows]}
+
+
+async def tool_get_project(user, project_id):
+    row = mcp_project(user, project_id)
+    checks = db.all('SELECT at, ok, status, ms FROM checks WHERE project_id = ? AND at > ? ORDER BY at', row['id'], now_ms() - DAY)
+    move = db.one('SELECT * FROM moves WHERE project_id = ? ORDER BY created_at DESC LIMIT 1', row['id'])
+    project = public_project(row)
+    current = (project['hosting'] or {}).get('current') or {}
+    return {
+        'id': project['id'], 'repo': project['repo'], 'kind': project['kind'], 'runsOn': project['active'], 'previous': project['previous'],
+        'url': project['url'], 'connectedClouds': sorted(project['clouds']), 'installPullRequest': project['prUrl'],
+        # Names only: values of settings and secrets stay in Cloudhop.
+        'hosting': {'platform': current.get('platform'), 'url': current.get('url'), 'variables': [item['name'] for item in current.get('variables') or []]} if current else None,
+        'uptime24h': uptime_summary(checks), 'latestMove': move_summary(move) if move else None, 'link': dashboard_link(f"p/{row['id']}"),
+    }
+
+
+async def tool_get_activity(user, project_id='', limit='30'):
+    """Newest first. The same entries as the dashboard's Logs, without uptime lines."""
+    try:
+        count = min(max(int(limit), 1), 100)
+    except ValueError as error:
+        raise RepoError(400, 'limit is a number from 1 to 100') from error
+    scope, args = 'p.user_id = ?', [user['id']]
+    if project_id:
+        scope, args = scope + ' AND p.id = ?', [*args, mcp_project(user, project_id)['id']]
+    rows = db.all(f'SELECT r.id, r.at, r.event, r.data, p.id AS project_id, p.repo FROM reports r JOIN projects p ON p.id = r.project_id '
+                  f'WHERE {scope} ORDER BY r.at DESC, r.id DESC LIMIT ?', *args, count)
+    return {'entries': [{key: value for key, value in report_entry(row).items() if key != 'key'} for row in rows]}
+
+
+async def tool_propose_action(user, project_id, request):
+    """Turns a request into the same proposal the dashboard shows. Nothing runs: the link opens it for approval."""
+    row = mcp_project(user, project_id)
+    # Same inputs as the dashboard's command route, so the cost estimate counts every billed server.
+    proposal = proposal_for(request, {**public_project(row), 'servers': billed_servers(row)})
+    if proposal.get('reply'):
+        return {'proposed': False, 'reply': proposal['reply']}
+    # The link carries the short command this proposal stands for ("switch to gcp"), not the request, which can be long
+    # or mention the action anywhere: the dashboard rebuilds exactly this proposal from it.
+    command = agent.PHRASES[proposal['action']].format(proposal['cloud'])
+    return {'proposed': True, 'summary': proposal['summary'], 'action': proposal['action'], 'cloud': proposal['cloud'], 'warnings': proposal.get('warnings') or [],
+            'costChange': proposal.get('costChange'),
+            'approve': dashboard_link(f"p/{row['id']}?ask={quote(command)}"),
+            'note': 'Not started. The user approves it in the Cloudhop dashboard by opening the approve link.'}
+
+
+async def tool_plan_move(user, project_id, to, account_id=''):
+    """A dry run saved as a plan. Approving it, and every change on a platform, happens in the dashboard."""
+    row = mcp_project(user, project_id)
+    if (row.get('kind') or 'cloud') != 'platform':
+        raise RepoError(400, 'Moves are for hosting platform projects. For a cloud project, use propose_action, like "switch to gcp".')
+    move = await make_move_plan(row, user['id'], to, account_id or None)
+    plan = move['plan']
+    return {'moveId': move['id'], 'status': move['status'], 'to': plan['to'], 'copy': plan['copy'], 'secrets': plan['secrets'],
+            'missingSecrets': plan['missingSecrets'], 'warnings': plan['warnings'], 'steps': [step['title'] for step in plan['steps']],
+            'approve': dashboard_link(f"p/{row['id']}/hosting"), 'note': 'Planned only. The user reviews and approves it in the Cloudhop dashboard.'}
+
+
+async def tool_list_accounts(user):
+    rows = db.all('SELECT * FROM accounts WHERE user_id = ? ORDER BY created_at', user['id'])
+    return {'accounts': [{'id': row['id'], 'kind': row['kind'], 'label': row['label']} for row in rows]}
+
+
+PROJECT_ID = {'project_id': {'type': 'string', 'description': 'A project id from list_projects.'}}
+MCP_TOOLS = {tool.name: tool for tool in [
+    mcp_server.Tool('list_projects', "The user's Cloudhop projects: repo, where each runs, its address and dashboard link.", {}, [], tool_list_projects),
+    mcp_server.Tool('get_project', 'One project in detail: where it runs, connected clouds, hosting, 24-hour uptime and the latest move.', PROJECT_ID, ['project_id'], tool_get_project),
+    mcp_server.Tool('get_activity', 'Recent activity, newest first: approvals, deploys, switches, move steps and errors. Leave project_id empty for every project.',
+                    {**PROJECT_ID, 'limit': {'type': 'string', 'description': 'How many entries, 1 to 100. Default 30.'}}, [], tool_get_activity),
+    mcp_server.Tool('list_accounts', 'Connected accounts by kind and name (code hosts, clouds, platforms). No credentials.', {}, [], tool_list_accounts),
+    mcp_server.Tool('propose_action', 'Propose a deploy, switch, rollback, plan, connection check, cost refresh or removal, described in plain words '
+                    '(like "deploy to aws" or "switch to gcp"). Returns what it would do and a link where the user approves it. Never runs it.',
+                    {**PROJECT_ID, 'request': {'type': 'string', 'description': 'What to do, in plain words.'}}, ['project_id', 'request'], tool_propose_action),
+    mcp_server.Tool('plan_move', 'Plan moving a hosting platform project to another platform (dry run). Returns the plan and a link where the user approves it.',
+                    {**PROJECT_ID, 'to': {'type': 'string', 'enum': sorted(key for key, value in hosting.PLATFORM_TARGETS.items() if value['move_to'])},
+                     'account_id': {'type': 'string', 'description': 'The target platform account id from list_accounts. Not needed for github_pages.'}},
+                    ['project_id', 'to'], tool_plan_move, read_only=False),
+]}
+
+
+@app.post('/api/mcp')
+async def mcp_endpoint(request: Request):
+    """Streamable HTTP MCP endpoint. Bearer token only: cookies are ignored, so a web page cannot ride a signed-in session."""
+    origin = request.headers.get('origin')
+    if origin and origin != auth_origin(env['PUBLIC_URL']):
+        # The MCP spec asks servers to refuse other origins, against DNS rebinding from a browser.
+        return JSONResponse({'error': 'Origin not allowed'}, status_code=403)
+    token = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
+    row = db.one('SELECT * FROM mcp_tokens WHERE token_hash = ?', sha256(token)) if token.startswith(MCP_TOKEN_PREFIX) else None
+    user = db.one('SELECT * FROM users WHERE id = ?', row['user_id']) if row else None
+    if not user:
+        return JSONResponse({'error': 'Unauthorized. Create an MCP token in Cloudhop, under Profile.'}, status_code=401,
+                            headers={'WWW-Authenticate': 'Bearer realm="cloudhop"'})
+    db.run('UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?', now_ms(), row['id'])
+    try:
+        message = json.loads(await request.body())
+    except ValueError:
+        return JSONResponse(mcp_server._error(None, -32700, 'Parse error'), status_code=400)
+    answer = await mcp_server.handle(message, MCP_TOOLS, user)
+    return JSONResponse(answer) if answer else Response(status_code=202)
+
+
+@app.api_route('/api/mcp', methods=['GET', 'DELETE'])
+def mcp_no_stream():
+    # No server-sent event stream and no sessions to end (see mcp_server).
+    return Response(status_code=405, headers={'Allow': 'POST'})
 
 
 @app.api_route('/api/{rest:path}', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])

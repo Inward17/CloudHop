@@ -628,3 +628,17 @@ def test_a_retry_tells_same_name_projects_in_different_accounts_apart(client, fa
     assert done['status'] == 'done', done
     assert done['state']['site']['scope'] == 'a1' and done['state']['site']['name'] == 'shop'
     assert not any(call['method'] == 'POST' and call['url'].endswith('/a1/pages/projects') for call in hosts.calls), 'recovered, not created twice'
+
+
+def test_build_settings_written_into_workflows_cannot_carry_extra_yaml():
+    from cloudhop.errors import RepoError
+    injected = 'site\n  evil:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write'
+    for key, value in (('rootDirectory', injected), ('buildCommand', 'npm run build\n  evil: {}'), ('outputDirectory', '../../etc'),
+                       ('rootDirectory', 'a b'), ('outputDirectory', 'dist\r')):
+        source = {'platform': 'vercel', 'name': 'shop', 'url': 'https://shop.vercel.app', 'settings': {key: value}, 'variables': []}
+        for target in ('github_pages', 'flyio'):
+            with pytest.raises(RepoError):
+                hosting.move_plan(REPO, source, target, set())
+    fine = {'platform': 'vercel', 'name': 'shop', 'url': 'https://shop.vercel.app', 'variables': [],
+            'settings': {'rootDirectory': 'apps/web', 'outputDirectory': 'dist', 'buildCommand': 'npm run build -- --mode=prod'}}
+    assert hosting.move_plan(REPO, fine, 'github_pages', set())['settings']['rootDirectory'] == 'apps/web'

@@ -51,4 +51,19 @@ for (const [, name, body] of renderers) {
   if (!/^ {2}\S.*await (api\(|Promise\.all)/m.test(body.split('setPage(')[0])) continue;
   assert.match(body, /const onPage = navLive\(\);[\s\S]*await[\s\S]*if \(!onPage\(\)\) return;/, `${name} draws without checking the user is still on its page`);
 }
+// An approval link opened while signed out survives sign-in: remembered once, for this tab, local links only.
+const returnSource = app.match(/const RETURN_KEY = [\s\S]*?\r?\nfunction takeReturn\(\) \{[\s\S]*?\r?\n\}/);
+assert.ok(returnSource, 'rememberReturn and takeReturn not found in app.js');
+const store = new Map();
+const sessionStorage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)), removeItem: (key) => store.delete(key) };
+const { rememberReturn, takeReturn } = vm.runInNewContext(`${returnSource[0]}\n({ rememberReturn, takeReturn })`, { sessionStorage });
+rememberReturn('#/p/p1?ask=switch%20to%20gcp');
+assert.equal(takeReturn(), '#/p/p1?ask=switch%20to%20gcp', 'the approval link comes back after sign-in');
+assert.equal(takeReturn(), null, 'and only once');
+for (const unsafe of ['#/signin', '#/denied', '#/', 'https://evil.example/#/p/1', '#/p/1"><script>', 'javascript:alert(1)']) {
+  rememberReturn(unsafe);
+  assert.equal(takeReturn(), null, unsafe);
+}
+store.set('cloudhop-return', 'https://evil.example/');
+assert.equal(takeReturn(), null, 'a tampered value is ignored');
 console.log('route.test.mjs: ok');

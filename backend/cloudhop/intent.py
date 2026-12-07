@@ -5,6 +5,8 @@ and these keyword rules answer directly when no API key is set or the model is u
 """
 import re
 
+from .plans import cost_change
+
 CLOUD_WORDS = {'aws': 'aws', 'amazon': 'aws', 'gcp': 'gcp', 'google': 'gcp', 'digitalocean': 'digitalocean', 'hetzner': 'hetzner', 'hostinger': 'hostinger'}
 CLOUD_NAMES = {'aws': 'AWS', 'gcp': 'GCP', 'digitalocean': 'DigitalOcean', 'hetzner': 'Hetzner', 'hostinger': 'Hostinger'}
 CLOUD_PATTERN = '|'.join(CLOUD_WORDS)
@@ -20,6 +22,13 @@ def proposal_for(text, project):
     connected = list(project['clouds'])
     clouds = [CLOUD_WORDS[word] for word in re.findall(rf'\b({CLOUD_PATTERN})\b', text)]
     active, previous = project.get('active'), project.get('previous')
+    # Every server still billed. Switches keep the old server, and switching again keeps that one too, so 'previous'
+    # alone can miss some: the backend works the full list out from the project's history. None means it could not
+    # (then no estimate is shown rather than a wrong one).
+    billed = project['servers'] if 'servers' in project else [active, previous]
+
+    def costs(target, standby=None):
+        return None if billed is None else cost_change(billed, target, standby=standby)
 
     def require_connected(cloud):
         return None if cloud in connected else {'reply': f'{CLOUD_NAMES[cloud]} is not connected yet.'}
@@ -39,7 +48,7 @@ def proposal_for(text, project):
         if project.get('portability') in ('redesign', 'blocked'):
             return {'reply': 'Switch refused: portability report found parts that cannot move automatically. Fix those first.'}
         return require_connected(cloud) or {
-            'action': 'switch', 'cloud': cloud, 'source': active,
+            'action': 'switch', 'cloud': cloud, 'source': active, 'costChange': costs(cloud, standby=active),
             'summary': f'Move app from {CLOUD_NAMES[active]} to {CLOUD_NAMES[cloud]}',
             'warnings': [
                 'App stops accepting requests while the database is copied. Larger databases mean longer downtime.',
@@ -51,7 +60,7 @@ def proposal_for(text, project):
         if not previous or not active:
             return {'reply': 'There is no previous cloud to roll back to.'}
         return {
-            'action': 'rollback', 'cloud': previous, 'source': active,
+            'action': 'rollback', 'cloud': previous, 'source': active, 'costChange': costs(previous, standby=active),
             'summary': f'Go back from {CLOUD_NAMES[active]} to {CLOUD_NAMES[previous]}',
             'warnings': [f'Data written on {CLOUD_NAMES[active]} since the switch will not be copied back.'],
         }
@@ -87,7 +96,7 @@ def proposal_for(text, project):
         if active and cloud != active:
             return {'reply': f'App runs on {CLOUD_NAMES[active]}. Say "switch to {cloud}" to move it.'}
         return require_connected(cloud) or {
-            'action': 'deploy', 'cloud': cloud, 'source': '',
+            'action': 'deploy', 'cloud': cloud, 'source': '', 'costChange': None if active else costs(cloud),
             'summary': f'Deploy latest default branch to {CLOUD_NAMES[cloud]}',
             'warnings': ['Creates one small VM and a public address. You start paying the cloud provider.'],
         }

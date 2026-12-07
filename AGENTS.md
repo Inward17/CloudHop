@@ -2,6 +2,8 @@
 
 ## Changes and validation
 
+Use AI only where it is needed. If rules, parsing or plain code can do a job, do it that way: it is cheaper, faster, testable and gives the same answer every time. The LLM agent is for questions, unclear requests and reading logs; clear commands go through the keyword rules in `backend/cloudhop/intent.py` without a model call.
+
 Read SECURITY.md before reviewing or changing code. Keep changes focused and include regression tests for behavior fixes. Use isolated fixtures and mocked providers; do not access production data or run cloud deploy, switch, rollback or destroy operations as part of a review.
 
 Backend code is in backend/cloudhop, tests in backend/tests, the dashboard in frontend/public, deployment templates in backend/templates and the browser demo in demo. Check relevant backend changes with `ruff check cloudhop tests scripts` and `python -m pytest -q` from backend. Use the applicable checks in .github/workflows/ci.yml for frontend, scripts and infrastructure. Report what ran and what did not run.

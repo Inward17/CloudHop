@@ -22,6 +22,11 @@ def deploy_issues(service_map):
     for service in service_map['services']:
         if service['runtime'] not in ('node', 'python') and not service['hasDockerfile']:
             issues.append(f"{service['path']} needs a Dockerfile, because {service['runtime']} has no built-in build support.")
+    names = set()
+    for service in app_services(service_map):
+        if service['name'] in names:
+            issues.append(f"Multiple service paths generate the Compose name {service['name']}. Rename one directory before installing.")
+        names.add(service['name'])
     return issues
 
 
@@ -122,9 +127,12 @@ def compose_for(service_map):
              '    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, caddy:/data]',
              f"    depends_on: [{', '.join(service['name'] for service in services)}]"]
     for service in services:
+        context = './src' if service['path'] == '.' else './src/' + service['path']
+        if not re.fullmatch(r'[\w./-]+', context):
+            context = json.dumps(context, ensure_ascii=False)
         lines += [
             f"  {service['name']}:",
-            f"    build: ./src{'' if service['path'] == '.' else '/' + service['path']}",
+            f"    build: {context}",
             '    restart: unless-stopped',
             '    env_file: .env',
         ]
@@ -283,7 +291,10 @@ def cloud_account(kind, body):
 # The setup for clouds without CI sign-in: an SSH key and, where the cloud has an API, a scoped token, both kept as
 # CI secrets. A text file of steps rather than a script, so nothing runs with the user's credentials unread.
 SECRET_PLACES = {
-    'github': 'In GitHub: repo Settings, Secrets and variables, Actions, New repository secret.',
+    # Environment secrets, not repository secrets: only the default branch may use the cloudhop environment,
+    # so a pushed branch cannot read these.
+    'github': 'In GitHub: repo Settings, Environments, cloudhop (create it if it is missing), Add environment secret. '
+              'Do not use repository secrets: any branch can read those.',
     'gitlab': 'In GitLab: Settings, CI/CD, Variables. Mark them Protected and Masked (the base64 key is one line, so it can be masked).',
     'bitbucket': 'In Bitbucket: Repository settings, Repository variables. Tick Secured.',
     'azure': 'In Azure DevOps: edit the cloudhop pipeline, Variables. Tick Keep this value secret.',

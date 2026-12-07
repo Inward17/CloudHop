@@ -1493,6 +1493,16 @@ def move_plan(repo, source, target_platform, stored_secret_names, detected=None,
     elif not settings and not source:
         warnings.append(f"No current site and no static site found in the repo, so {target['name']} gets no build settings and publishes the repo "
                         'as it is. Set the build command and output folder there, or tell Cloudhop where the site runs today.')
+    # These are written into generated workflow files, so a line break in one would add YAML of its own. Folders are
+    # plain paths inside the repo.
+    for key in ('buildCommand', 'rootDirectory', 'outputDirectory'):
+        value = settings.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise RepoError(400, f'The current site\'s {key} has a line break or control character. Fix it on the platform first.')
+        if key != 'buildCommand' and (not re.fullmatch(r'[\w./@+-]+', value) or '..' in value.split('/')):
+            raise RepoError(400, f"The current site's {key} is not a plain folder inside the repo: {value[:80]}")
     if (source or {}).get('kind') == 'server':
         warnings.append(f"The current site is a running server on {PLATFORM_TARGETS[source['platform']]['name']}, not a static site. "
                         f"{target['name']} serves built files{' and functions' if target_platform != 'render' else ''}, so a server app may not work there. Test the new address before moving the domain.")

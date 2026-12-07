@@ -57,7 +57,7 @@ def app_jwt(app_id, private_key_pem, now=None):
     try:
         key = serialization.load_pem_private_key(pem.encode(), password=None)
     except (ValueError, TypeError) as error:
-        raise RepoError(500, 'GITHUB_APP_PRIVATE_KEY is not a valid private key. See README.') from error
+        raise RepoError(500, 'GITHUB_APP_PRIVATE_KEY is not a valid private key. See docs/setup.md.') from error
     seconds = int((now if now is not None else now_ms()) / 1000)
     header = _b64url(json.dumps({'alg': 'RS256', 'typ': 'JWT'}, separators=(',', ':')).encode())
     payload = _b64url(json.dumps({'iat': seconds - 60, 'exp': seconds + 540, 'iss': str(app_id)}, separators=(',', ':')).encode())

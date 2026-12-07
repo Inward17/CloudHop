@@ -185,3 +185,12 @@ def test_analyze_never_reads_private_repos_with_the_servers_token(client, fake_h
 
     hosts = fake_hosts({**manifest, 'GET api.github.com/repos/acme/secret': {'private': False, 'visibility': 'public'}})
     assert client.post('/api/analyze', json={'repo': 'acme/secret'}, headers=ORIGIN).status_code == 200
+
+
+def test_random_tokens_are_always_43_letters_and_digits():
+    from cloudhop.store import random_token
+    tokens = [random_token() for _ in range(2000)]
+    # Stripping + and / from base64 made some 39 characters long, so length checks failed now and then.
+    assert {len(token) for token in tokens} == {43}
+    assert all(token.isascii() and token.isalnum() for token in tokens)
+    assert len(set(tokens)) == len(tokens)

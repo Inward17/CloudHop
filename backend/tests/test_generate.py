@@ -338,3 +338,46 @@ def test_cloud_access_grants_repos_and_only_that_accounts_latest_check():
 def test_the_aws_role_may_simulate_only_its_own_policy():
     text = bootstrap_for('aws', 'me/app', {'accountId': '111122223333', 'region': 'us-east-1'}, trust_for('github', {'repo': 'me/app'}))
     assert re.search(r'Action: iam:SimulatePrincipalPolicy\n\s+Resource: !Sub arn:aws:iam::\$\{AWS::AccountId\}:role/cloudhop-[\w-]+-deploy\n', text)
+
+
+def test_the_aws_role_cannot_tag_other_servers_into_its_project_or_copy_their_disks():
+    text = bootstrap_for('aws', 'me/app', {'accountId': '111122223333', 'region': 'us-east-1'}, trust_for('github', {'repo': 'me/app'}))
+    tags = re.search(r"- Effect: Deny\n\s+Action: ec2:CreateTags\n\s+Resource: '\*'\n\s+Condition:\n\s+StringNotEquals:\n"
+                     r"\s+'aws:ResourceTag/cloudhop-project': 'cloudhop-[\w-]+'\n\s+'ec2:CreateAction': \[([^\]]+)\]", text)
+    assert tags and "'RunInstances'" in tags.group(1) and "'CreateSecurityGroup'" in tags.group(1)
+    copies = re.search(r"- Effect: Deny\n\s+Action: \[([^\]]+)\]\n\s+Resource: '\*'\n", text.split('copied or shared', 1)[1])
+    assert copies and all(f"'ec2:{action}'" in copies.group(1) for action in ('CreateSnapshot', 'ModifySnapshotAttribute', 'CreateImage'))
+
+
+def test_ssh_cloud_secrets_go_into_the_protected_environment_on_github():
+    from cloudhop.generate import ssh_setup
+    from cloudhop.main import install_description
+    steps = ssh_setup('digitalocean', 'me/app', {'region': 'nyc1'}, 'github')
+    assert 'Environments, cloudhop' in steps and 'New repository secret' not in steps
+    assert 'Environments > cloudhop' in install_description('github', [])
+    assert 'every branch' in install_description('bitbucket', [])
+
+
+def test_moves_and_deploys_show_what_they_do_to_the_monthly_bill():
+    from cloudhop.intent import proposal_for
+    from cloudhop.plans import server_monthly
+    assert {cloud: server_monthly(cloud) for cloud in ('aws', 'gcp', 'digitalocean', 'hetzner', 'hostinger')} ==         {'aws': 20, 'gcp': 18, 'digitalocean': 6, 'hetzner': 5, 'hostinger': None}, 'Hostinger is a server the user already pays for'
+    clouds = {'aws': {}, 'hetzner': {}, 'hostinger': {}}
+    money = lambda change: (change['from'], change['to'], change['afterRemoving'])  # noqa: E731
+
+    # First switch: the old server stays as standby, so the bill goes up until it is removed.
+    first = proposal_for('switch to hetzner', {'clouds': clouds, 'active': 'aws', 'previous': None})['costChange']
+    assert money(first) == (20, 25, 5) and first['standby'] == 'aws'
+    # Switching to the standby that already runs adds nothing; removing the old one later saves.
+    to_standby = proposal_for('switch to hetzner', {'clouds': clouds, 'active': 'aws', 'previous': 'hetzner'})['costChange']
+    assert money(to_standby) == (25, 25, 5)
+    # Rolling back keeps both servers too.
+    back = proposal_for('roll back', {'clouds': clouds, 'active': 'hetzner', 'previous': 'aws'})['costChange']
+    assert money(back) == (25, 25, 20) and back['standby'] == 'hetzner'
+    # A first deploy adds one server and leaves nothing behind.
+    deploy = proposal_for('deploy to hetzner', {'clouds': clouds, 'active': None, 'previous': None})['costChange']
+    assert money(deploy) == (0, 5, None)
+
+    assert proposal_for('switch to hostinger', {'clouds': clouds, 'active': 'aws', 'previous': None})['costChange'] is None
+    assert proposal_for('deploy to aws', {'clouds': clouds, 'active': 'aws', 'previous': None})['costChange'] is None, 'redeploying changes nothing'
+    assert 'costChange' not in proposal_for('check aws', {'clouds': clouds, 'active': 'aws', 'previous': None})

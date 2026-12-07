@@ -44,9 +44,9 @@ const b64url = (input) => {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 };
 
-// The key must be PKCS#8 ("BEGIN PRIVATE KEY"). GitHub downloads PKCS#1, so the README shows the one-line conversion.
+// The key must be PKCS#8 ("BEGIN PRIVATE KEY"). GitHub downloads PKCS#1, so docs/setup.md shows the one-line conversion.
 export async function appJwt(appId, privateKeyPem, now = Date.now()) {
-  if (!privateKeyPem.includes('BEGIN PRIVATE KEY')) throw new RepoError(500, 'GITHUB_APP_PRIVATE_KEY must be PKCS#8. See README.');
+  if (!privateKeyPem.includes('BEGIN PRIVATE KEY')) throw new RepoError(500, 'GITHUB_APP_PRIVATE_KEY must be PKCS#8. See docs/setup.md.');
   const der = Uint8Array.from(atob(privateKeyPem.replace(/-----[^-]+-----|\s/g, '')), (char) => char.charCodeAt(0));
   const key = await crypto.subtle.importKey('pkcs8', der, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
   const seconds = Math.floor(now / 1000);

@@ -32,13 +32,13 @@ const LLMS = [
   ['mistral', 'Mistral', 'https://console.mistral.ai/api-keys'], ['groq', 'Groq', 'https://console.groq.com/keys'], ['xai', 'xAI Grok', 'https://console.x.ai'],
   ['deepseek', 'DeepSeek', 'https://platform.deepseek.com/api_keys'], ['together', 'Together AI', 'https://api.together.ai/settings/api-keys'], ['openrouter', 'OpenRouter', 'https://openrouter.ai/keys'],
 ];
-const KIND_NAMES = { github_app: 'GitHub App', github_token: 'GitHub token', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', aws: 'AWS', gcp: 'GCP', digitalocean: 'DigitalOcean', hetzner: 'Hetzner', hostinger: 'Hostinger', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean Apps', coolify: 'Coolify', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
+const KIND_NAMES = { github_app: 'GitHub App', github_token: 'GitHub token', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', aws: 'AWS', gcp: 'GCP', digitalocean: 'DigitalOcean', hetzner: 'Hetzner', hostinger: 'Hostinger', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean Apps', coolify: 'Coolify', mcp: 'MCP server', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
 // Hosting platforms can be saved and checked now; deploying to them is not built yet.
 const PLATFORM_KINDS = ['render', 'vercel', 'cloudflare', 'netlify', 'koyeb', 'railway', 'heroku', 'flyio', 'northflank', 'do_apps', 'coolify'];
 const CODE_KINDS = ['github_app', 'github_token', 'gitlab_token', 'bitbucket_token', 'azure_token'];
 // Per code host: display name, repo format, its CI, and where pipeline secrets go.
 const HOSTS = {
-  github: { name: 'GitHub', example: 'owner/repo', ci: 'GitHub Actions', secrets: 'In GitHub, open the repo Settings, then Secrets and variables, then Actions.' },
+  github: { name: 'GitHub', example: 'owner/repo', ci: 'GitHub Actions', secrets: 'In GitHub, open the repo Settings, then Environments, then cloudhop, and add both as environment secrets. Not repository secrets: any branch can read those.' },
   gitlab: { name: 'GitLab', example: 'group/project', ci: 'GitLab CI', secrets: 'In GitLab, open the project Settings, then CI/CD, then Variables. Mark both masked.' },
   bitbucket: { name: 'Bitbucket', example: 'workspace/repo', ci: 'Bitbucket Pipelines', secrets: 'In Bitbucket, open Repository settings. Turn on Pipelines, then add both under Repository variables, marked secured.' },
   azure: { name: 'Azure DevOps', example: 'organization/project/repo', ci: 'Azure Pipelines', secrets: 'In Azure DevOps, open the cloudhop pipeline (created on the first run), choose Edit, then Variables. Mark both secret.' },
@@ -150,37 +150,38 @@ function logoMark(size = 18) {
     svg('circle', { cx: 18.5, cy: 18, r: 2.2 }));
 }
 
-// Theme: "system" follows the device; theme.js applies the saved choice before first paint.
-const THEMES = { system: ['monitor', 'Theme: match device'], light: ['sun', 'Theme: light'], dark: ['moon', 'Theme: dark'] };
-const NEXT_THEME = { system: 'light', light: 'dark', dark: 'system' };
+// Theme: light or dark. Until the user picks one, the page uses (and keeps following) the device's setting;
+// theme.js applies the same choice before first paint.
+const THEMES = { light: ['sun', 'Light theme', 'dark'], dark: ['moon', 'Dark theme', 'light'] };
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
 function savedTheme() {
-  try { return THEMES[localStorage.getItem('cloudhop-theme')] ? localStorage.getItem('cloudhop-theme') : 'system'; } catch { return 'system'; }
+  // An old "system" choice counts as no choice.
+  try { return THEMES[localStorage.getItem('cloudhop-theme')] ? localStorage.getItem('cloudhop-theme') : null; } catch { return null; }
 }
-function applyTheme(theme) {
-  if (theme === 'system') delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = theme;
-  const dark = theme === 'dark' || (theme === 'system' && darkQuery.matches);
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#0d1012' : '#f6f8f7');
+let chosenTheme = savedTheme();
+const shownTheme = () => chosenTheme ?? (darkQuery.matches ? 'dark' : 'light');
+function applyTheme() {
+  const theme = shownTheme();
+  document.documentElement.dataset.theme = theme;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#0d1012' : '#f6f8f7');
+  document.querySelectorAll('.theme-toggle').forEach((button) => button.showTheme?.());
 }
-let currentTheme = savedTheme();
-applyTheme(currentTheme);
-darkQuery.addEventListener('change', () => applyTheme(currentTheme));
+applyTheme();
+darkQuery.addEventListener('change', () => { if (!chosenTheme) applyTheme(); });
 function themeButton() {
   const button = el('button', { className: 'plain theme-toggle' });
-  const show = (theme) => {
-    const [iconName, label] = THEMES[theme];
+  button.showTheme = () => {
+    const [iconName, label, other] = THEMES[shownTheme()];
     button.replaceChildren(icon(iconName, 18));
-    button.title = `${label} (click to change)`;
-    button.setAttribute('aria-label', `${label}. Change theme`);
+    button.title = `${label}. Switch to ${other}`;
+    button.setAttribute('aria-label', `${label}. Switch to ${other} theme`);
   };
   button.onclick = () => {
-    currentTheme = NEXT_THEME[currentTheme];
-    try { localStorage.setItem('cloudhop-theme', currentTheme); } catch { /* Not saved; still applies for this visit. */ }
-    applyTheme(currentTheme);
-    show(currentTheme);
+    chosenTheme = THEMES[shownTheme()][2];
+    try { localStorage.setItem('cloudhop-theme', chosenTheme); } catch { /* Not saved; still applies for this visit. */ }
+    applyTheme();
   };
-  show(currentTheme);
+  button.showTheme();
   return button;
 }
 
@@ -350,6 +351,12 @@ function feed(events, showRepo = false) {
 function setPage(section, ...nodes) {
   clearInterval(pollTimer);
   document.body.classList.remove('nav-open');
+  // The page eases in when the user arrives on it (or it replaces its loading placeholder), not when it redraws in
+  // place after an action or a refresh.
+  const skeletonShown = nodes[0]?.classList?.contains('skeleton');
+  const entering = location.hash !== setPage.lastHash || setPage.lastWasSkeleton;
+  setPage.lastHash = location.hash;
+  setPage.lastWasSkeleton = skeletonShown;
   const link = (href, iconName, label, key, count = 0) => el('a', { href, className: `nav-link ${section === key ? 'on' : ''}` }, icon(iconName, 17), text('span', label),
     count ? el('span', { className: 'nav-count', title: `${count} project${count === 1 ? '' : 's'} need you`, ariaLabel: `${count} need you` }, String(count)) : null);
   const waiting = needsCount(projectsCache);
@@ -387,7 +394,7 @@ function setPage(section, ...nodes) {
         el('button', { className: 'search-trigger', onclick: openPalette }, icon('search', 16), text('span', 'Search projects and actions'), text('kbd', 'Ctrl K')),
         themeButton(),
         el('a', { href: '#/profile', className: 'topbar-avatar', ariaLabel: 'Your profile', title: 'Your profile' }, avatar(user, 32))),
-      el('main', { className: 'content' }, el('div', { className: 'inner' }, ...nodes.filter(Boolean)))),
+      el('main', { className: `content${entering && !skeletonShown ? ' enter' : ''}` }, el('div', { className: 'inner' }, ...nodes.filter(Boolean)))),
     // Phones: the main places at the thumb, with what needs you counted on Home. Hidden on wider screens.
     el('nav', { className: 'bottom-nav', ariaLabel: 'Main, phone' },
       link('#/', 'home', 'Home', 'home', waiting),
@@ -471,6 +478,20 @@ document.addEventListener('click', (event) => {
 
 /* Sign in */
 
+// Where to go after sign-in: a local dashboard link only (#/...), never the sign-in pages themselves, kept for this tab.
+const RETURN_KEY = 'cloudhop-return';
+const returnable = (hash) => typeof hash === 'string' && /^#\/[\w\-/?=&%.~+]{1,500}$/.test(hash) && !/^#\/(signin|denied)?(\?|$)/.test(hash);
+function rememberReturn(hash) {
+  try { if (returnable(hash)) sessionStorage.setItem(RETURN_KEY, hash); } catch { /* Storage blocked: sign-in lands on Home. */ }
+}
+function takeReturn() {
+  try {
+    const hash = sessionStorage.getItem(RETURN_KEY);
+    sessionStorage.removeItem(RETURN_KEY);
+    return returnable(hash) ? hash : null;
+  } catch { return null; }
+}
+
 function renderGate(denied = false) {
   clearInterval(pollTimer);
   const parts = [];
@@ -485,13 +506,14 @@ function renderGate(denied = false) {
     form.onsubmit = action(button, async () => {
       const result = await api('/auth/login', { method: 'POST', body: { token: input.value } });
       user = (await api('/auth/me')).user;
+      const next = takeReturn() ?? '#/';
       // Changing the hash already triggers routing; calling route() too would render twice at once.
-      if (location.hash === '#/') route();
-      else location.hash = '#/';
+      if (location.hash === next) route();
+      else location.hash = next;
     });
     parts.push(form);
   }
-  if (!methods.github && !methods.adminToken) parts.push(notice('No sign-in method is set up. Configure GitHub sign-in or ADMIN_TOKEN on the backend. See README.'));
+  if (!methods.github && !methods.adminToken) parts.push(notice('No sign-in method is set up. Configure GitHub sign-in or ADMIN_TOKEN on the backend. See docs/setup.md.'));
   const point = (iconName, line) => el('li', {}, icon(iconName, 19), line);
   root.replaceChildren(el('div', { className: 'gate' },
     el('section', { className: 'gate-art' }, brand('#'),
@@ -630,6 +652,7 @@ function accountDetail(account) {
     const platform = Object.values(SITE_PLATFORMS).find((item) => item.account === account.kind);
     return `Token encrypted. ${platform?.move ? 'Sites move here' : 'Finds sites'}${platform?.pause ? ', can pause' : ''}`;
   }
+  if (account.kind === 'mcp') return `${data.readOnlyTools} of ${data.tools} tools offered to the agent (read-only)`;
   if (account.kind === 'hostinger') return `Server ${data.host}, signs in as ${data.user ?? 'root'}`;
   if (SSH_CLOUDS.includes(account.kind)) return `${account.kind === 'hetzner' ? 'Location' : 'Region'} ${data.region}, token stays in your CI`;
   return `Project ${data.projectId}, ${data.region}`;
@@ -676,7 +699,7 @@ function reconnectButton(account, label = 'Reconnect') {
 // Actions Cloudhop never needs. If a live check finds any allowed, the identity has extra permissions.
 const UNNEEDED = new Set(['iam:CreateUser', 'iam:CreateAccessKey', 'iam:AttachUserPolicy', 'iam:PutRolePolicy', 'rds:DeleteDBInstance', 'lambda:CreateFunction', 'kms:ScheduleKeyDeletion', 'organizations:LeaveOrganization',
   'resourcemanager.projects.setIamPolicy', 'resourcemanager.projects.delete', 'iam.serviceAccountKeys.create', 'cloudsql.instances.delete', 'container.clusters.delete', 'secretmanager.versions.access', 'bigquery.datasets.delete']);
-const HOST_OF_KIND = { github_app: 'GitHub', github_token: 'GitHub', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean', coolify: 'Coolify', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
+const HOST_OF_KIND = { github_app: 'GitHub', github_token: 'GitHub', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean', coolify: 'Coolify', mcp: 'MCP server', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
 
 function accessFact(label, value) {
   return el('div', { className: 'access-fact' }, text('span', label, 'muted small'), text('strong', value));
@@ -743,6 +766,15 @@ function cloudAccessView(account, access) {
   ];
 }
 
+function mcpAccessView(account, access) {
+  const offered = access.scopes.filter((scope) => scope.offered).length;
+  return [
+    el('div', { className: 'access-facts' }, accessFact('Tools', String(access.scopes.length)), accessFact('Offered to the agent', String(offered))),
+    notice(access.note, 'info'),
+    el('div', { className: 'access-list' }, el('table', {}, el('tbody', {}, ...access.scopes.map((scope) => el('tr', {},
+      el('td', {}, scope.name), el('td', { className: 'num' }, pill(scope.offered ? 'Read-only, offered' : 'Not offered', scope.offered ? 'ok' : '')))))))];
+}
+
 function platformAccessView(account, access) {
   const name = KIND_NAMES[account.kind];
   return [
@@ -773,7 +805,7 @@ function showAccess(account) {
   dialog.showModal();
   api(`/accounts/${account.id}/access`)
     .finally(() => body.removeAttribute('aria-busy'))
-    .then((access) => body.replaceChildren(...(access.kind === 'cloud' ? cloudAccessView(account, access) : access.kind === 'platform' ? platformAccessView(account, access) : codeAccessView(account, access)).filter(Boolean)))
+    .then((access) => body.replaceChildren(...(access.kind === 'cloud' ? cloudAccessView(account, access) : access.kind === 'mcp' ? mcpAccessView(account, access) : access.kind === 'platform' ? platformAccessView(account, access) : codeAccessView(account, access)).filter(Boolean)))
     .catch((error) => body.replaceChildren(notice(error.message)));
 }
 
@@ -808,6 +840,7 @@ const ACCOUNT_TYPES = {
     ['heroku', 'Heroku', 'cloud', 'API key · apps move here'], ['flyio', 'Fly.io', 'cloud', 'Org token · apps move here'], ['northflank', 'Northflank', 'cloud', 'API token · apps move here'],
     ['do_apps', 'DigitalOcean Apps', 'cloud', 'Scoped token · sites move here'], ['coolify', 'Coolify', 'cloud', 'Your Coolify · apps move here']],
   ai: LLMS.map(([key, name]) => [key, name, 'bolt', 'Your key for the agent']),
+  mcp: [['mcp', 'MCP server', 'bolt', 'Read-only tools for the agent']],
 };
 
 function platformPane(kind, name, hint, tokenUrl) {
@@ -833,7 +866,7 @@ function addAccountDialog() {
         el('div', { className: 'row' }, el('div', { className: 'icon-box ok' }, icon('github', 18)), el('div', { className: 'grow' }, text('h3', 'GitHub App, recommended'), text('p', 'Pick repos on GitHub. Cloudhop keeps only an installation id and gets a fresh 1-hour token each time.', 'muted small'))),
         methods.githubApp
           ? el('div', {}, el('button', { type: 'button', className: 'github', onclick: () => { location.href = '/api/github/install'; } }, icon('github', 16), 'Install on GitHub'))
-          : notice('The GitHub App is not configured on the backend yet. README explains the settings.', 'info')),
+          : notice('The GitHub App is not configured on the backend yet. docs/setup.md explains the settings.', 'info')),
       text('h3', 'Or a personal token, for testing'),
       accountForm('github_token', [token('Fine-grained, limited to your repos, with read and write on Contents, Pull requests, Actions and Workflows (and Pages, for moves to GitHub Pages).')], 'Save GitHub token', 'GitHub token saved, encrypted.')),
     gitlab: el('div', { className: 'stack' },
@@ -883,8 +916,12 @@ function addAccountDialog() {
     heroku: platformPane('heroku', 'Heroku', 'API key from Account settings, or an authorization from Applications with an expiry date. Heroku has no free dynos.', 'https://dashboard.heroku.com/account/applications'),
     cloudflare: platformPane('cloudflare', 'Cloudflare', 'API token from My Profile, API Tokens, with Cloudflare Pages Edit (and Zone DNS Read for domain checks). Limit it to one account and set an expiry date.', 'https://dash.cloudflare.com/profile/api-tokens'),
     ...Object.fromEntries(LLMS.map(([key, name, url]) => [key, llmPane(key, name, url)])),
+    mcp: el('div', { className: 'stack' },
+      notice('The agent may call only tools the server marks read-only, and treats their answers as data. Cloudhop checks the server answers before saving. Use a public https address.', 'info'),
+      accountForm('mcp', [['label', 'Name', { placeholder: 'Team runbook', required: false }], ['url', 'Server address', { placeholder: 'https://mcp.example.com/mcp', inputMode: 'url' }, 'Its Streamable HTTP endpoint.'],
+        ['token', 'Bearer token', { type: 'password', required: false }, 'Only if the server needs one. Stored encrypted.']], 'Save MCP server', 'MCP server saved. The agent can use its read-only tools.')),
   };
-  const names = Object.fromEntries([...ACCOUNT_TYPES.code, ...ACCOUNT_TYPES.cloud, ...ACCOUNT_TYPES.platform, ...ACCOUNT_TYPES.ai].map(([key, name]) => [key, name]));
+  const names = Object.fromEntries([...ACCOUNT_TYPES.code, ...ACCOUNT_TYPES.cloud, ...ACCOUNT_TYPES.platform, ...ACCOUNT_TYPES.ai, ...ACCOUNT_TYPES.mcp].map(([key, name]) => [key, name]));
   const dialog = el('dialog', { className: 'wide' });
   const close = () => el('button', { type: 'button', className: 'plain small', ariaLabel: 'Close', onclick: () => dialog.close() }, icon('x', 18));
   const tiles = (types) => el('div', { className: 'type-grid' }, ...types.map(([key, name, iconName, line, soon]) => el('button', soon
@@ -897,7 +934,8 @@ function addAccountDialog() {
     text('h3', 'Code hosts'), tiles(ACCOUNT_TYPES.code),
     text('h3', 'Clouds'), tiles(ACCOUNT_TYPES.cloud),
     text('h3', 'Hosting platforms'), text('p', 'Sites can move between Vercel, Cloudflare Pages and Render.', 'muted small'), tiles(ACCOUNT_TYPES.platform),
-    text('h3', 'AI agent'), text('p', 'Optional. Without a key of your own, the agent runs on Cloudhop.', 'muted small'), tiles(ACCOUNT_TYPES.ai)));
+    text('h3', 'AI agent'), text('p', 'Optional. Without a key of your own, the agent runs on Cloudhop.', 'muted small'), tiles(ACCOUNT_TYPES.ai),
+    text('h3', 'MCP servers'), text('p', 'Optional. Gives the agent read-only tools from your own MCP servers.', 'muted small'), tiles(ACCOUNT_TYPES.mcp)));
   const show = (key) => dialog.replaceChildren(el('div', { className: 'stack' },
     el('div', { className: 'row' }, el('button', { type: 'button', className: 'plain small', ariaLabel: 'Back to account types', onclick: choose }, icon('undo', 16)), text('h2', `Add ${names[key]}`, 'grow'), close()),
     panes[key]));
@@ -923,8 +961,9 @@ const ACCOUNT_GROUPS = [
   ['Clouds', 'Servers Cloudhop builds in your own cloud accounts.', CLOUDS, 'cloud'],
   ['Hosting platforms', 'Platforms Cloudhop finds sites on and moves them to.', PLATFORM_KINDS, 'platform'],
   ['AI keys', 'Your own key for the agent, used instead of Cloudhop\'s.', LLMS.map(([key]) => key), 'ai'],
+  ['MCP servers', 'Outside tools the agent may read from, such as runbooks or monitoring.', ['mcp'], 'mcp'],
 ];
-const ACCOUNT_EMPTY = { code: 'Connect GitHub, GitLab, Bitbucket or Azure DevOps to start a project.', cloud: 'Add a cloud to deploy a server.', platform: 'Add a platform to find or move a site.', ai: 'Optional: without one the agent uses Cloudhop\'s key.' };
+const ACCOUNT_EMPTY = { code: 'Connect GitHub, GitLab, Bitbucket or Azure DevOps to start a project.', cloud: 'Add a cloud to deploy a server.', platform: 'Add a platform to find or move a site.', ai: 'Optional: without one the agent uses Cloudhop\'s key.', mcp: 'Optional: add a server so the agent can look things up in your own tools.' };
 
 async function renderAccounts(query = '') {
   const onPage = navLive();
@@ -964,9 +1003,44 @@ function describeAgent(agent) {
   return system ? `${browser} on ${system}` : browser;
 }
 
+// AI assistants connect over MCP with a personal token. They read and propose; approving stays here.
+function mcpCard({ tokens, url }) {
+  const shown = el('div', { className: 'stack' });
+  const [nameLabel, nameInput] = field('Name', { required: true, maxLength: 60, placeholder: 'Claude Desktop', autocomplete: 'off' }, 'The assistant that will use it, so you know which to revoke.');
+  const create = el('button', {}, icon('plus', 15), 'Create token');
+  const form = el('form', { className: 'row mcp-new' }, el('div', { className: 'grow' }, nameLabel), create);
+  const snippet = (label, value) => el('div', { className: 'stack tight' }, text('div', label, 'muted small'), el('div', { className: 'row copy-row' }, text('code', value, 'grow mono'), copyButton(value)));
+  form.onsubmit = action(create, async () => {
+    const made = await api('/profile/mcp-tokens', { method: 'POST', body: { name: nameInput.value } });
+    shown.replaceChildren(
+      notice('Copy the token now. Cloudhop stores only its hash and cannot show it again.', 'info'),
+      snippet('Token', made.token),
+      snippet('Claude Code', `claude mcp add --transport http cloudhop ${made.url} --header "Authorization: Bearer ${made.token}"`),
+      snippet('Claude Desktop, Cursor and other clients (JSON)', JSON.stringify({ mcpServers: { cloudhop: { type: 'http', url: made.url, headers: { Authorization: `Bearer ${made.token}` } } } })));
+    nameInput.value = '';
+    list.replaceChildren(...rows((await api('/profile/mcp-tokens')).tokens));
+  });
+  const rows = (items) => items.length ? items.map((token) => {
+    const revoke = el('button', { className: 'ghost small' }, icon('trash', 14), 'Revoke');
+    revoke.onclick = action(revoke, async () => {
+      await api(`/profile/mcp-tokens/${token.id}`, { method: 'DELETE' });
+      showToast(`Revoked ${token.name}. It stops working at once.`, 'info');
+      list.replaceChildren(...rows((await api('/profile/mcp-tokens')).tokens));
+    });
+    return el('tr', {}, el('td', {}, text('strong', token.name)), el('td', { className: 'muted hide-sm' }, ago(token.createdAt)),
+      el('td', { className: 'muted' }, token.lastUsedAt ? `Used ${ago(token.lastUsedAt)}` : 'Never used'), el('td', { style: 'text-align:right' }, revoke));
+  }) : [el('tr', {}, el('td', { colSpan: 4, className: 'muted small' }, 'No tokens yet.'))];
+  const list = el('tbody', {}, ...rows(tokens));
+  return el('section', { className: 'card stack' },
+    cardHead('AI assistants (MCP)', `Connect Claude, Cursor or another MCP client to ${url}. It can read your projects, status and activity, and propose deploys, switches and moves.`),
+    notice('Assistants never approve or run anything. Each proposal comes back as a link that opens here, where you approve it.', 'info'),
+    form, shown,
+    el('div', { className: 'table-wrap' }, el('table', {}, el('thead', {}, el('tr', {}, text('th', 'Token'), text('th', 'Created', 'hide-sm'), text('th', 'Last used'), text('th', ''))), list)));
+}
+
 async function renderProfile() {
   const onPage = navLive();
-  const { user: me, counts, sessions } = await api('/profile');
+  const [{ user: me, counts, sessions }, mcp] = await Promise.all([api('/profile'), api('/profile/mcp-tokens')]);
   if (!onPage()) return;
   currentProject = null;
   const since = new Date(me.createdAt).toLocaleDateString([], { year: 'numeric', month: 'long', day: 'numeric' });
@@ -1031,6 +1105,7 @@ async function renderProfile() {
       kpi('monitor', 'Active sessions', String(sessions.length), text('div', others ? `${others} on other devices` : 'Only this device', 'kpi-foot')),
       kpi('shield', 'Sign-in method', me.viaGithub ? 'GitHub' : 'Admin token', text('div', 'No password stored', 'kpi-foot'))),
     el('div', { className: 'grid grid-main' }, details, securityCard()),
+    mcpCard(mcp),
     sessionsCard,
     danger);
 }
@@ -1207,6 +1282,18 @@ function quickActions(project) {
 const proposalDialog = el('dialog', { ariaLabel: 'Confirm action' });
 
 // Asks the backend what a command would do, then shows it for approval. Nothing runs before approval.
+// What approving does to the monthly bill, from list prices. Approving never removes a server: a switch keeps the old
+// one as standby, so the bill first goes up, and the saving comes once the standby is removed. Both are shown.
+function costLine(change) {
+  if (!change) return null;
+  const tone = (to, from) => (to < from ? 'tone-ok' : to > from ? 'tone-warn' : '');
+  const now = change.to === change.from ? `No change, $${change.to} a month` : change.from ? `$${change.from} to $${change.to} a month` : `About $${change.to} a month`;
+  return el('div', { className: 'cost-line', title: change.note },
+    el('div', { className: 'row between' }, text('span', change.from ? 'Monthly cost' : 'New monthly cost', 'muted'), text('strong', `${now}, estimated`, tone(change.to, change.from))),
+    change.afterRemoving == null ? null : el('div', { className: 'row between' }, text('span', `After you remove ${CLOUD_NAMES[change.standby]}`, 'muted'),
+      text('strong', `$${change.afterRemoving} a month`, tone(change.afterRemoving, change.from))));
+}
+
 async function propose(project, command, afterRun, onReply) {
   try {
     const proposal = await api(`/projects/${project.id}/command`, { method: 'POST', body: { text: command } });
@@ -1237,6 +1324,7 @@ async function propose(project, command, afterRun, onReply) {
     const cancel = el('button', { type: 'button', className: 'ghost', onclick: () => proposalDialog.close() }, 'Cancel');
     proposalDialog.replaceChildren(el('div', { className: 'proposal' },
       el('div', { className: 'row' }, el('div', { className: `icon-box ${destructive ? 'warn' : ''}` }, icon(destructive ? 'alert' : 'bolt', 18)), text('h2', proposal.summary, 'grow')),
+      costLine(proposal.costChange),
       proposal.warnings.length ? el('ul', {}, ...proposal.warnings.map((warning) => text('li', warning))) : null,
       confirm,
       el('div', { className: 'row' }, approve, cancel)));
@@ -1276,12 +1364,15 @@ function routeCard(project) {
     const connected = Boolean(project.clouds[cloud]);
     const live = project.active === cloud;
     let state = pill('Not connected');
+    const standby = !live && project.previous === cloud;
     if (live) state = pill('Live', 'ok');
-    else if (project.previous === cloud) state = pill('Standby, still billing', 'warn');
+    else if (standby) state = pill('Standby', 'warn');
     else if (connected) state = pill('Connected', 'info');
+    // A short pill fits the narrow card; the billing warning gets its own line instead of stretching it.
     return el('div', { className: `node ${live ? 'live' : ''} ${connected ? '' : 'off'}` },
       el('div', { className: 'node-name' }, icon('cloud', 17), CLOUD_NAMES[cloud]),
       el('div', {}, state),
+      standby ? text('div', 'Still billing until you remove it', 'small warn-note') : null,
       text('div', project.clouds[cloud]?.region ?? 'No account yet', 'muted small mono'));
   };
   const used = CLOUDS.filter((cloud) => project.clouds[cloud]);
@@ -2264,6 +2355,8 @@ async function route() {
     // A signed-out visit to the plain address shows the homepage; its buttons come back to #/signin. Any other
     // link (sign-in errors, #/denied, a deep link) still shows the sign-in screen.
     if (!path && !location.search) return location.replace('home.html');
+    // A deep link (an assistant's approval link, say) is kept for after sign-in, which otherwise lands on Home.
+    rememberReturn(location.hash);
     return renderGate(parts[0] === 'denied');
   }
   // Slow pages show a placeholder after a moment; fast ones never flash it. Only the newest navigation may draw it,
@@ -2277,7 +2370,18 @@ async function route() {
     else if (parts[0] === 'logs') renderAllLogs();
     else if (parts[0] === 'profile') await renderProfile();
     else if (parts[0] === 'projects') await renderProjects(query === 'new');
-    else if (parts[0] === 'p' && parts[1]) await renderProject(parts[1], parts[2]);
+    else if (parts[0] === 'p' && parts[1]) {
+      await renderProject(parts[1], parts[2]);
+      // An assistant's proposal link (#/p/<id>?ask=...): open the same approval dialog as typing it here. It still
+      // needs the Approve click, and destroy still needs the cloud typed.
+      const ask = new URLSearchParams(query).get('ask');
+      // The page is drawn: stop the loading placeholder now, or a slow proposal would let it cover the page.
+      clearTimeout(skeletonTimer);
+      if (ask && current()) {
+        history.replaceState(null, '', `#/${path}`);
+        await propose(projectsCache.find((project) => project.id === parts[1]) ?? { id: parts[1] }, ask.slice(0, 200));
+      }
+    }
     else await renderHome(query === 'welcome');
   } catch (error) {
     if (!error.quiet) showToast(error.message);
@@ -2323,5 +2427,8 @@ document.body.append(palette, proposalDialog);
   } catch {
     showToast('Cannot reach the Cloudhop backend. Is it running?');
   }
+  // Back from GitHub sign-in (which lands on Home): carry on to the link that asked for it.
+  const back = user ? takeReturn() : null;
+  if (back) history.replaceState(null, '', back);
   route();
 })();
