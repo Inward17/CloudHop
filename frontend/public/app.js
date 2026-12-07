@@ -113,7 +113,7 @@ function svg(tag, attrs = {}, ...children) {
   return node;
 }
 // A service logo from brands.js, or null when there is none.
-const BRAND_OF_KIND = { github_app: 'github', github_token: 'github', gitlab_token: 'gitlab', bitbucket_token: 'bitbucket', azure_token: 'azure', aws: 'aws', gcp: 'gcp', digitalocean: 'digitalocean', hetzner: 'hetzner', hostinger: 'hostinger', render: 'render', vercel: 'vercel', cloudflare: 'cloudflare', netlify: 'netlify', koyeb: 'koyeb', railway: 'railway', heroku: 'heroku', flyio: 'flyio', do_apps: 'digitalocean', github_pages: 'github' };
+const BRAND_OF_KIND = { github_app: 'github', github_token: 'github', gitlab_token: 'gitlab', bitbucket_token: 'bitbucket', azure_token: 'azure', aws: 'aws', gcp: 'gcp', digitalocean: 'digitalocean', hetzner: 'hetzner', hostinger: 'hostinger', render: 'render', vercel: 'vercel', cloudflare: 'cloudflare', netlify: 'netlify', koyeb: 'koyeb', railway: 'railway', heroku: 'heroku', flyio: 'flyio', do_apps: 'digitalocean', github_pages: 'github', anthropic: 'claude', gemini: 'googlegemini', xai: 'x' };
 function brandLogo(key, size = 20) {
   const brand = window.BRANDS?.[BRAND_OF_KIND[key] ?? key];
   if (!brand) return null;

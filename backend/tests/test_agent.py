@@ -338,6 +338,24 @@ def test_gemini_goes_to_its_own_address_and_accepts_prefixed_model_names(web, fa
     assert 'generativelanguage.googleapis.com' in chat_calls(hosts)[0]['url']
 
 
+@pytest.mark.parametrize('kind', sorted(agent.COMPATIBLE))
+def test_every_provider_key_is_checked_saved_and_used_at_its_own_address(web, fake_hosts, kind):
+    spec = agent.COMPATIBLE[kind]
+    base = spec['base'].removeprefix('https://')
+    key = f'{kind}-key-0123456789abcd'
+    project_id = project(web)
+    models = [{'id': 'm-1'}] if kind == 'together' else {'data': [{'id': 'm-1'}]}  # Together lists models as a bare array.
+    routes = {**ROUTES, f'GET {base}/models': models, f'POST {base}/chat/completions': done('Hi.')}
+    if spec.get('key_check'):
+        routes[f"GET {base}{spec['key_check']}"] = {'data': {'label': 'k'}}
+    hosts = fake_hosts(routes)
+    saved = web.post('/api/accounts', json={'kind': kind, 'token': key, 'model': 'm-1'}, headers=ORIGIN)
+    assert saved.status_code == 201, saved.text
+    assert ask(web, project_id) == {'reply': 'Hi.'}
+    call = chat_calls(hosts)[0]
+    assert call['url'].startswith(spec['base']) and call['auth'] == f'Bearer {key}'
+
+
 def test_clear_commands_use_the_rules_and_only_questions_or_unclear_requests_use_the_model(web, monkeypatch):
     project_id = project(web, ['gcp'])
     fake = claude(monkeypatch, says('The log shows a quota error.'), says('Here is the failed step.'), says('The build ran out of memory.'),
