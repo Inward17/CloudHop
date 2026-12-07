@@ -1,4 +1,5 @@
-"""Hosting platforms (Render, Vercel, Cloudflare, Netlify, Koyeb, Railway, Heroku, Fly.io, Northflank, DigitalOcean App Platform, Coolify):
+"""Hosting platforms (Render, Vercel, Cloudflare, Netlify, Koyeb, Railway, Heroku, Fly.io, Northflank, DigitalOcean App Platform, Coolify)
+and backend platforms (Convex, Supabase), which are not move targets. Tokens are checked
 against the platform, and shown on the Access view. Finding and moving sites lives in hosting.py.
 
 Each adapter: whoami(token) -> label, access(token) -> {kind: 'platform', ...}.
@@ -264,6 +265,50 @@ class Coolify:
                        f"{json.loads(token)['url'].rstrip('/')}/security/api-tokens")
 
 
+class Convex:
+    """Backend platform: functions and database. Sites keep deploying from their own host; this checks the team token."""
+    API = 'https://api.convex.dev/v1'
+    name = 'Convex'
+
+    async def projects(self, token):
+        details = await _get(f'{self.API}/token_details', token)
+        if details.get('type') != 'teamToken' or not isinstance(details.get('teamId'), int):
+            raise RepoError(401, 'Use a Convex team access token (Team settings, Access tokens), not a project or deploy key.')
+        data = await _get(f"{self.API}/teams/{details['teamId']}/projects?limit=100", token)
+        return details, data.get('items') or []
+
+    async def whoami(self, token):
+        details, projects = await self.projects(token)
+        return (projects[0].get('teamSlug') if projects else None) or details.get('name') or 'Convex'
+
+    async def access(self, token):
+        _details, projects = await self.projects(token)
+        return _access('convex', [{'name': project.get('name') or project.get('slug'), 'detail': f"Project, production {project.get('prodDeploymentName') or 'not deployed'}"} for project in projects],
+                       'Convex team tokens can change every project and deployment in the team. Builds that run convex deploy need '
+                       'their own CONVEX_DEPLOY_KEY, kept secret on the site host; moving the site does not move the Convex backend.',
+                       'https://dashboard.convex.dev/team/settings/access-tokens')
+
+
+class Supabase:
+    """Backend platform: Postgres, auth and storage. Checks a personal access token and lists what it reaches."""
+    API = 'https://api.supabase.com/v1'
+    name = 'Supabase'
+
+    async def whoami(self, token):
+        orgs = await _get(f'{self.API}/organizations', token) or []
+        return (orgs[0].get('name') if orgs else None) or 'Supabase'
+
+    async def access(self, token):
+        orgs, projects = await asyncio.gather(_get(f'{self.API}/organizations', token), _get(f'{self.API}/projects', token))
+        names = {org.get('id'): org.get('name') for org in orgs or []}
+        return _access('supabase', [{'name': project.get('name') or project.get('id'), 'detail': f"Project in {names.get(project.get('organization_id')) or 'an organization'}, {project.get('region') or 'region unknown'}"}
+                                    for project in projects or []],
+                       'Supabase personal access tokens act as you in every organization. Set an expiry date. Keep the service_role key out of '
+                       'browser builds; only the anon key and project URL belong in public variables.',
+                       'https://supabase.com/dashboard/account/tokens')
+
+
 PLATFORMS = {'render': Render(), 'vercel': Vercel(), 'cloudflare': Cloudflare(), 'netlify': Netlify(), 'koyeb': Koyeb(), 'railway': Railway(), 'heroku': Heroku(), 'flyio': FlyIO(),
-             'northflank': Northflank(), 'do_apps': DigitalOceanApps(), 'coolify': Coolify()}
+             'northflank': Northflank(), 'do_apps': DigitalOceanApps(), 'coolify': Coolify(),
+             'convex': Convex(), 'supabase': Supabase()}
 

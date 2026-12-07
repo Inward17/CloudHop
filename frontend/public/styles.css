@@ -152,7 +152,7 @@ input:focus, select:focus { border-color: var(--brand); outline: none; box-shado
 .pill.brand::before { background: var(--brand); }
 .pill.run::before { animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
-.badge { display: inline-grid; place-items: center; min-width: 38px; height: 22px; padding: 0 7px; border-radius: 6px; font: 600 12px var(--mono); letter-spacing: .02em; background: var(--raised); border: 1px solid var(--line); color: var(--ink-2); }
+.badge { display: inline-grid; place-items: center; min-width: 38px; height: 22px; padding: 0 7px; border-radius: 6px; font: 600 12px var(--mono); letter-spacing: .02em; background: var(--raised); border: 1px solid var(--line); color: var(--ink-2); white-space: nowrap; }
 .notice { display: flex; gap: 10px; align-items: flex-start; border-radius: 10px; padding: 11px 14px; font-size: 13px; background: var(--warn-soft); color: var(--ink); }
 .notice .icon { color: var(--warn); margin-top: 1px; }
 .notice.good { background: var(--ok-soft); }
@@ -221,7 +221,9 @@ dialog.wide { width: min(640px, calc(100vw - 32px)); max-height: calc(100dvh - 3
 }
 .icon-box.brand-box { background: var(--raised); border: 1px solid var(--line); color: var(--ink); }
 .brand-logo { flex: none; display: block; }
-.kind { display: inline-flex; align-items: center; gap: 8px; }
+/* Logo and type pill on one line; a long name ends in an ellipsis instead of wrapping. */
+.kind { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0; vertical-align: middle; }
+.kind .badge { display: inline-block; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 20px; }
 .type-tile:hover { background: var(--hover); border-color: var(--brand-line); filter: none; }
 .row-actions { display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
 .access-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
@@ -428,6 +430,16 @@ details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
   .gate-art { padding: 28px 20px; }
   .gate-art h2 { font-size: 24px; }
   .hide-sm { display: none; }
+  /* Narrow tables: row buttons show only their icon (each keeps its aria-label), and long names break instead of pushing the table sideways. */
+  .row-actions button > span { display: none; }
+  td strong { overflow-wrap: anywhere; }
+  /* Account rows stack: name and buttons on top, the type below, so nothing is squeezed or pushed sideways. */
+  .account-table, .account-table tbody { display: block; }
+  .account-table thead { display: none; }
+  .account-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 12px; row-gap: 6px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .account-table td { padding: 0; border: 0; }
+  .account-table td:nth-child(2) { grid-row: 2; }
+  .account-table td:last-child { grid-column: 2; grid-row: 1 / span 2; }
   .credit-row { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 480px) {
@@ -438,7 +450,7 @@ details summary { cursor: pointer; font-size: 13px; color: var(--muted); }
   .route { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .route-line { display: none; }
   .search-trigger span { display: none; }
-  .search-trigger { width: auto; margin-left: auto; }
+  .search-trigger { width: 40px; height: 40px; min-height: 40px; padding: 0; margin-left: auto; justify-content: center; flex: none; }
   .theme-toggle { margin-left: 0; }
   .topbar-avatar { margin-left: 0; }
   .demo-banner { font-size: 12px; padding: 6px 12px; bottom: 10px; border-radius: 10px; }

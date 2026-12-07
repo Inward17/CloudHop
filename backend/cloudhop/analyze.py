@@ -6,6 +6,17 @@ import json
 import re
 
 
+def _keep(service, why):
+    # A hosted backend the app calls over the network: it keeps working from any host once its variables move.
+    return {'binding': {'service': service, 'tier': 'auto', 'why': why}}
+
+
+CONVEX = _keep('Convex', 'Functions and data stay on Convex. A build that runs convex deploy needs CONVEX_DEPLOY_KEY as a secret on the new host')
+SUPABASE = _keep('Supabase', 'Keeps calling Supabase. Move its URL and anon key; the service_role key stays a server-only secret')
+APPWRITE = _keep('Appwrite', 'Keeps calling Appwrite. Add the new domain as a web platform in the Appwrite project')
+POCKETBASE = _keep('PocketBase', 'Keeps calling your PocketBase server, which runs on any host with a persistent disk')
+
+
 def _code(service, why):
     return {'binding': {'service': service, 'tier': 'code', 'why': why}}
 
@@ -55,6 +66,9 @@ NODE_DEPS = {
     '@azure/storage-blob': _code('Blob Storage SDK', 'Swap client'),
     '@azure/service-bus': _code('Service Bus', 'Replace with target queue service'),
     '@azure/cosmos': _redesign('Cosmos DB', 'No equal API elsewhere; data model must change'),
+    'convex': CONVEX, '@supabase/supabase-js': SUPABASE, '@supabase/ssr': SUPABASE, 'appwrite': APPWRITE, 'node-appwrite': APPWRITE, 'pocketbase': POCKETBASE,
+    'firebase': _keep('Firebase client', 'Keeps calling Firebase. Add the new domain to Authentication, Authorized domains'),
+    '@nhost/nhost-js': _keep('Nhost', 'Keeps calling Nhost. Add the new domain to its allowed redirect URLs'),
 }
 
 PYTHON_DEPS = {
@@ -72,6 +86,7 @@ PYTHON_DEPS = {
     'firebase-admin': _redesign('Firebase', 'Auth and Firestore have no direct equal elsewhere'),
     'azure-storage-blob': _code('Blob Storage SDK', 'Swap client'),
     'azure-cosmos': _redesign('Cosmos DB', 'No equal API elsewhere; data model must change'),
+    'convex': CONVEX, 'supabase': SUPABASE, 'appwrite': APPWRITE, 'pocketbase': POCKETBASE,
 }
 
 COMPOSE_IMAGES = {

@@ -32,9 +32,11 @@ const LLMS = [
   ['mistral', 'Mistral', 'https://console.mistral.ai/api-keys'], ['groq', 'Groq', 'https://console.groq.com/keys'], ['xai', 'xAI Grok', 'https://console.x.ai'],
   ['deepseek', 'DeepSeek', 'https://platform.deepseek.com/api_keys'], ['together', 'Together AI', 'https://api.together.ai/settings/api-keys'], ['openrouter', 'OpenRouter', 'https://openrouter.ai/keys'],
 ];
-const KIND_NAMES = { github_app: 'GitHub App', github_token: 'GitHub token', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', aws: 'AWS', gcp: 'GCP', digitalocean: 'DigitalOcean', hetzner: 'Hetzner', hostinger: 'Hostinger', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean Apps', coolify: 'Coolify', mcp: 'MCP server', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
+const KIND_NAMES = { github_app: 'GitHub App', github_token: 'GitHub token', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', aws: 'AWS', gcp: 'GCP', digitalocean: 'DigitalOcean', hetzner: 'Hetzner', hostinger: 'Hostinger', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean Apps', coolify: 'Coolify', convex: 'Convex', supabase: 'Supabase', mcp: 'MCP server', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
 // Hosting platforms can be saved and checked now; deploying to them is not built yet.
-const PLATFORM_KINDS = ['render', 'vercel', 'cloudflare', 'netlify', 'koyeb', 'railway', 'heroku', 'flyio', 'northflank', 'do_apps', 'coolify'];
+const PLATFORM_KINDS = ['render', 'vercel', 'cloudflare', 'netlify', 'koyeb', 'railway', 'heroku', 'flyio', 'northflank', 'do_apps', 'coolify', 'convex', 'supabase'];
+// Backends apps call (functions, database, auth). Their tokens are checked and their projects listed; sites do not move there.
+const BACKEND_KINDS = ['convex', 'supabase'];
 const CODE_KINDS = ['github_app', 'github_token', 'gitlab_token', 'bitbucket_token', 'azure_token'];
 // Per code host: display name, repo format, its CI, and where pipeline secrets go.
 const HOSTS = {
@@ -391,7 +393,7 @@ function setPage(section, ...nodes) {
         el('button', { className: 'plain menu-button', ariaLabel: 'Open menu', onclick: () => document.body.classList.toggle('nav-open') }, icon('menu', 20)),
         // On phones the sidebar (and its logo) is tucked away, so the top bar carries the logo.
         el('div', { className: 'topbar-brand' }, brand()),
-        el('button', { className: 'search-trigger', onclick: openPalette }, icon('search', 16), text('span', 'Search projects and actions'), text('kbd', 'Ctrl K')),
+        el('button', { className: 'search-trigger', ariaLabel: 'Search projects and actions', onclick: openPalette }, icon('search', 16), text('span', 'Search projects and actions'), text('kbd', 'Ctrl K')),
         themeButton(),
         el('a', { href: '#/profile', className: 'topbar-avatar', ariaLabel: 'Your profile', title: 'Your profile' }, avatar(user, 32))),
       el('main', { className: `content${entering && !skeletonShown ? ' enter' : ''}` }, el('div', { className: 'inner' }, ...nodes.filter(Boolean)))),
@@ -648,6 +650,7 @@ function accountDetail(account) {
   if (account.kind === 'azure_token') return `Organization ${data.organization}, token encrypted`;
   if (account.kind === 'aws') return `Account ${data.accountId}, ${data.region}`;
   if (LLMS.some(([key]) => key === account.kind)) return `Your key for the agent${data.model ? `, ${data.model}` : ''}, encrypted`;
+  if (BACKEND_KINDS.includes(account.kind)) return 'Token encrypted. Backend your apps call, projects listed under Access';
   if (PLATFORM_KINDS.includes(account.kind)) {
     const platform = Object.values(SITE_PLATFORMS).find((item) => item.account === account.kind);
     return `Token encrypted. ${platform?.move ? 'Sites move here' : 'Finds sites'}${platform?.pause ? ', can pause' : ''}`;
@@ -664,7 +667,7 @@ function accountsTable(accounts, openAdd) {
       text('p', 'Connect a code host and at least one cloud to deploy.', 'muted'),
       el('button', { onclick: () => openAdd() }, icon('plus', 16), 'Add account'));
   }
-  return el('div', { className: 'table-wrap' }, el('table', {},
+  return el('div', { className: 'table-wrap' }, el('table', { className: 'account-table' },
     el('thead', {}, el('tr', {}, text('th', 'Account'), text('th', 'Type'), text('th', 'What it does', 'hide-sm'), el('th', { className: 'num hide-sm', title: 'Cloudhop projects that deploy with this account. Repos it can reach are under Access.' }, 'Used by projects'), text('th', ''))),
     el('tbody', {}, ...accounts.map((account) => {
       const remove = el('button', { className: 'plain small', ariaLabel: `Remove ${account.label}`, title: 'Remove' }, icon('trash', 15));
@@ -699,7 +702,7 @@ function reconnectButton(account, label = 'Reconnect') {
 // Actions Cloudhop never needs. If a live check finds any allowed, the identity has extra permissions.
 const UNNEEDED = new Set(['iam:CreateUser', 'iam:CreateAccessKey', 'iam:AttachUserPolicy', 'iam:PutRolePolicy', 'rds:DeleteDBInstance', 'lambda:CreateFunction', 'kms:ScheduleKeyDeletion', 'organizations:LeaveOrganization',
   'resourcemanager.projects.setIamPolicy', 'resourcemanager.projects.delete', 'iam.serviceAccountKeys.create', 'cloudsql.instances.delete', 'container.clusters.delete', 'secretmanager.versions.access', 'bigquery.datasets.delete']);
-const HOST_OF_KIND = { github_app: 'GitHub', github_token: 'GitHub', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean', coolify: 'Coolify', mcp: 'MCP server', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
+const HOST_OF_KIND = { github_app: 'GitHub', github_token: 'GitHub', gitlab_token: 'GitLab', bitbucket_token: 'Bitbucket', azure_token: 'Azure DevOps', render: 'Render', vercel: 'Vercel', cloudflare: 'Cloudflare', netlify: 'Netlify', koyeb: 'Koyeb', railway: 'Railway', heroku: 'Heroku', flyio: 'Fly.io', northflank: 'Northflank', do_apps: 'DigitalOcean', coolify: 'Coolify', convex: 'Convex', supabase: 'Supabase', mcp: 'MCP server', ...Object.fromEntries(LLMS.map(([key, name]) => [key, name])) };
 
 function accessFact(label, value) {
   return el('div', { className: 'access-fact' }, text('span', label, 'muted small'), text('strong', value));
@@ -781,7 +784,7 @@ function platformAccessView(account, access) {
     el('div', { className: 'access-facts' },
       accessFact('Reaches', `${access.scopes.length} ${access.scopes.length === 1 ? 'place' : 'places'}`),
       accessFact('Token', access.expires ? `Expires ${new Date(access.expires).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })}` : 'No expiry reported')),
-    notice(`Platform projects use this token to find sites built from your repos and to move them to ${name}. Every move is planned first and needs your approval.`, 'info'),
+    notice(BACKEND_KINDS.includes(account.kind) ? `Cloudhop uses this token only to list the ${name} projects your apps call. Sites never move to ${name}.` : `Platform projects use this token to find sites built from your repos and to move them to ${name}. Every move is planned first and needs your approval.`, 'info'),
     el('div', { className: 'stack tight' },
       text('h3', 'What the token reaches'),
       access.scopes.length
@@ -838,14 +841,15 @@ const ACCOUNT_TYPES = {
   platform: [['render', 'Render', 'cloud', 'API key · sites move here'], ['vercel', 'Vercel', 'cloud', 'Access token · sites move here'], ['cloudflare', 'Cloudflare', 'cloud', 'API token · sites move here'],
     ['netlify', 'Netlify', 'cloud', 'Access token · sites move here'], ['koyeb', 'Koyeb', 'cloud', 'API token · apps move here'], ['railway', 'Railway', 'cloud', 'Account token · apps move here'],
     ['heroku', 'Heroku', 'cloud', 'API key · apps move here'], ['flyio', 'Fly.io', 'cloud', 'Org token · apps move here'], ['northflank', 'Northflank', 'cloud', 'API token · apps move here'],
-    ['do_apps', 'DigitalOcean Apps', 'cloud', 'Scoped token · sites move here'], ['coolify', 'Coolify', 'cloud', 'Your Coolify · apps move here']],
+    ['do_apps', 'DigitalOcean Apps', 'cloud', 'Scoped token · sites move here'], ['coolify', 'Coolify', 'cloud', 'Your Coolify · apps move here'],
+    ['convex', 'Convex', 'bolt', 'Team token · backend projects'], ['supabase', 'Supabase', 'bolt', 'Access token · backend projects']],
   ai: LLMS.map(([key, name]) => [key, name, 'bolt', 'Your key for the agent']),
   mcp: [['mcp', 'MCP server', 'bolt', 'Read-only tools for the agent']],
 };
 
-function platformPane(kind, name, hint, tokenUrl) {
+function platformPane(kind, name, hint, tokenUrl, use = `Platform projects use this token to find sites built from your repos and to move them to ${name}.`) {
   return el('div', { className: 'stack' },
-    notice(`Platform projects use this token to find sites built from your repos and to move them to ${name}. It is checked with ${name}, stored encrypted and never shown again.`, 'info'),
+    notice(`${use} It is checked with ${name}, stored encrypted and never shown again.`, 'info'),
     el('div', {}, externalLink(tokenUrl, `Create a ${name} token`)),
     accountForm(kind, [['label', 'Name', { placeholder: 'Sandbox', required: false }], ['token', 'API token', { type: 'password' }, hint]], `Save ${name} account`, `${name} account saved, token encrypted.`));
 }
@@ -913,6 +917,10 @@ function addAccountDialog() {
       notice('For your own Coolify, self-hosted or Coolify Cloud. Cloudhop calls its API at the address you give, which must be a public https address. The token is checked, stored encrypted and never shown again.', 'info'),
       accountForm('coolify', [['label', 'Name', { placeholder: 'Home server', required: false }], ['url', 'Coolify address', { placeholder: 'https://coolify.example.com', inputMode: 'url', spellcheck: false }, 'The address you open Coolify at.'],
         ['token', 'API token', { type: 'password' }, 'From Keys & Tokens, API tokens, with read and write (not root). Enable the API in Settings first.']], 'Save Coolify account', 'Coolify account saved, token encrypted.')),
+    convex: platformPane('convex', 'Convex', 'Team access token from Team settings, Access tokens. It can change every project in the team, so use a separate team while testing.', 'https://dashboard.convex.dev/team/settings/access-tokens',
+      'Cloudhop lists the Convex projects your apps call. The backend stays on Convex when a site moves; a build that runs convex deploy needs its CONVEX_DEPLOY_KEY as a secret on the new host.'),
+    supabase: platformPane('supabase', 'Supabase', 'Personal access token from Account, Access tokens, with an expiry date. It acts as you in every organization.', 'https://supabase.com/dashboard/account/tokens',
+      'Cloudhop lists the Supabase projects your apps call. The backend stays on Supabase when a site moves; copy its URL and anon key, never the service_role key, to public variables.'),
     heroku: platformPane('heroku', 'Heroku', 'API key from Account settings, or an authorization from Applications with an expiry date. Heroku has no free dynos.', 'https://dashboard.heroku.com/account/applications'),
     cloudflare: platformPane('cloudflare', 'Cloudflare', 'API token from My Profile, API Tokens, with Cloudflare Pages Edit (and Zone DNS Read for domain checks). Limit it to one account and set an expiry date.', 'https://dash.cloudflare.com/profile/api-tokens'),
     ...Object.fromEntries(LLMS.map(([key, name, url]) => [key, llmPane(key, name, url)])),
@@ -959,7 +967,7 @@ function securityCard() {
 const ACCOUNT_GROUPS = [
   ['Code hosts', 'Where your repos live; deploys run in their CI.', CODE_KINDS, 'code'],
   ['Clouds', 'Servers Cloudhop builds in your own cloud accounts.', CLOUDS, 'cloud'],
-  ['Hosting platforms', 'Platforms Cloudhop finds sites on and moves them to.', PLATFORM_KINDS, 'platform'],
+  ['Hosting platforms', 'Platforms Cloudhop finds sites on and moves them to, and backends your apps call.', PLATFORM_KINDS, 'platform'],
   ['AI keys', 'Your own key for the agent, used instead of Cloudhop\'s.', LLMS.map(([key]) => key), 'ai'],
   ['MCP servers', 'Outside tools the agent may read from, such as runbooks or monitoring.', ['mcp'], 'mcp'],
 ];

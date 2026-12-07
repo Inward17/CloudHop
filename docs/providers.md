@@ -59,3 +59,13 @@ Tested against fakes of the Vercel, Cloudflare, Render, Netlify, Koyeb, Railway,
 - **Render**: the full move was run (find, plan with settings read from the repo, create, build, check, uptime, pause and resume).
 - **Cloudflare Pages**: the token checks and planning were run. Creating the project stopped at Cloudflare's own missing GitHub connection, which Cloudhop reports with the fix.
 - **Vercel, Netlify, Koyeb, Railway, Heroku, Fly.io, Northflank, DigitalOcean App Platform, GitHub Pages, Coolify**: not yet run on a real account. Their request shapes come from the official docs and API clients.
+
+## Backend platforms (Convex, Supabase)
+
+Backends an app calls for functions, data and auth. They are not move targets: a site moves between hosts and keeps calling the same backend.
+
+- **Accounts**: a Convex team access token (Team settings, Access tokens; project tokens and deploy keys are refused) or a Supabase personal access token. Cloudhop checks the token and lists the projects it reaches on the Access view.
+- **Analysis** finds the client libraries (`convex`, `@supabase/supabase-js`, `@supabase/ssr`, `firebase`, `appwrite`, `node-appwrite`, `@nhost/nhost-js`, `pocketbase`, and the Python `convex`, `supabase`, `appwrite`, `pocketbase`) with file and line, and marks them portable with what to carry over: `CONVEX_DEPLOY_KEY` as a secret on the new host when the build runs `convex deploy`, Supabase's URL and anon key (never the service_role key), and the new domain in Firebase, Appwrite or Nhost settings. `firebase-admin` still needs redesign.
+- Not added as accounts: Firebase (uses Google Cloud credentials, already covered by the GCP account), Appwrite and Nhost (detection only for now: their project keys are per project, so one token cannot list a team's backends), PocketBase (self-hosted; deploy it as a server on a cloud or Coolify). Railway, Render and Fly.io were already hosting platforms.
+
+Tested against fakes of the Convex and Supabase management APIs in `backend/tests/test_backend_platforms.py`; not yet run on a real account.
