@@ -291,7 +291,10 @@ def cloud_account(kind, body):
 # The setup for clouds without CI sign-in: an SSH key and, where the cloud has an API, a scoped token, both kept as
 # CI secrets. A text file of steps rather than a script, so nothing runs with the user's credentials unread.
 SECRET_PLACES = {
-    'github': 'In GitHub: repo Settings, Secrets and variables, Actions, New repository secret.',
+    # Environment secrets, not repository secrets: only the default branch may use the cloudhop environment,
+    # so a pushed branch cannot read these.
+    'github': 'In GitHub: repo Settings, Environments, cloudhop (create it if it is missing), Add environment secret. '
+              'Do not use repository secrets: any branch can read those.',
     'gitlab': 'In GitLab: Settings, CI/CD, Variables. Mark them Protected and Masked (the base64 key is one line, so it can be masked).',
     'bitbucket': 'In Bitbucket: Repository settings, Repository variables. Tick Secured.',
     'azure': 'In Azure DevOps: edit the cloudhop pipeline, Variables. Tick Keep this value secret.',

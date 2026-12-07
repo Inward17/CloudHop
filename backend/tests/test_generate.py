@@ -340,6 +340,24 @@ def test_the_aws_role_may_simulate_only_its_own_policy():
     assert re.search(r'Action: iam:SimulatePrincipalPolicy\n\s+Resource: !Sub arn:aws:iam::\$\{AWS::AccountId\}:role/cloudhop-[\w-]+-deploy\n', text)
 
 
+def test_the_aws_role_cannot_tag_other_servers_into_its_project_or_copy_their_disks():
+    text = bootstrap_for('aws', 'me/app', {'accountId': '111122223333', 'region': 'us-east-1'}, trust_for('github', {'repo': 'me/app'}))
+    tags = re.search(r"- Effect: Deny\n\s+Action: ec2:CreateTags\n\s+Resource: '\*'\n\s+Condition:\n\s+StringNotEquals:\n"
+                     r"\s+'aws:ResourceTag/cloudhop-project': 'cloudhop-[\w-]+'\n\s+'ec2:CreateAction': \[([^\]]+)\]", text)
+    assert tags and "'RunInstances'" in tags.group(1) and "'CreateSecurityGroup'" in tags.group(1)
+    copies = re.search(r"- Effect: Deny\n\s+Action: \[([^\]]+)\]\n\s+Resource: '\*'\n", text.split('copied or shared', 1)[1])
+    assert copies and all(f"'ec2:{action}'" in copies.group(1) for action in ('CreateSnapshot', 'ModifySnapshotAttribute', 'CreateImage'))
+
+
+def test_ssh_cloud_secrets_go_into_the_protected_environment_on_github():
+    from cloudhop.generate import ssh_setup
+    from cloudhop.main import install_description
+    steps = ssh_setup('digitalocean', 'me/app', {'region': 'nyc1'}, 'github')
+    assert 'Environments, cloudhop' in steps and 'New repository secret' not in steps
+    assert 'Environments > cloudhop' in install_description('github', [])
+    assert 'every branch' in install_description('bitbucket', [])
+
+
 def test_moves_and_deploys_show_what_they_do_to_the_monthly_bill():
     from cloudhop.intent import proposal_for
     from cloudhop.plans import server_monthly

@@ -166,7 +166,7 @@ ACCOUNT_SECRETS = {'github_token': _token, 'gitlab_token': _token, 'bitbucket_to
 PLATFORM_KINDS = set(PLATFORMS)
 
 SECRET_PLACES = {
-    'github': 'repo Settings > Secrets and variables > Actions',
+    'github': 'repo Settings > Environments > cloudhop > Environment secrets (not repository secrets, which any branch can read)',
     'gitlab': 'project Settings > CI/CD > Variables, marked masked',
     'bitbucket': 'repository settings > Repository variables, marked secured. Pipelines must be enabled there too',
     'azure': 'the cloudhop pipeline > Edit > Variables, marked secret',
@@ -183,6 +183,9 @@ def install_description(provider, notes):
         lines += ['', 'Cloud access is limited to the `cloudhop` GitHub environment, which only the default branch may use. Add required reviewers to it for a second approval on every run.']
     if provider == 'gitlab':
         lines += ['', 'Cloud access is limited to pipelines on the default branch. Protect that branch.']
+    if provider == 'bitbucket':
+        lines += ['', '**Warning:** Bitbucket cloud access and repository variables are available to pipelines on every branch. '
+                  'Only give write access to this repository to people you trust with your cloud account.']
     if provider == 'azure':
         lines += ['', 'Create a service connection named `cloudhop` that uses workload identity federation, then add its id as pipeline variable CLOUDHOP_SERVICE_CONNECTION_ID.']
     if notes:
@@ -363,6 +366,9 @@ def report_rejection(project_id, body):
     expected_cloud = run['source'] if body['event'] == 'switch_failed' else run['cloud']
     if run['action'] != STATE_EVENTS[body['event']] or body['cloud'] != expected_cloud:
         return 'The report does not match the approved action.'
+    # 'from' becomes the project's previous cloud (the rollback target), so it must be the source this run was approved with.
+    if body['event'] in ('switched', 'rolled_back') and body.get('from') != run['source']:
+        return 'The report does not match the approved source.'
     if db.one('SELECT 1 FROM runs WHERE project_id = ? AND at > ?', project_id, run['at']):
         return 'A newer action was approved since this run started.'
     if not db.run("UPDATE runs SET status = 'reported' WHERE id = ? AND status = 'requested'", run['id']):
@@ -680,7 +686,7 @@ async def create_account(request: Request, session=Session):
             tools = await server.tools()
         except RepoError as error:
             raise RepoError(400, f'Could not use that MCP server: {error.message}') from error
-        data = {'url': address, 'tools': len(tools), 'readOnlyTools': sum(1 for tool in tools if tool['readOnly'])}
+        data = {'url': address, 'tools': len(tools), 'readOnlyTools': sum(1 for tool in tools if tool['readOnly'] and not tool['openWorld'])}
         label = str((hello.get('serverInfo') or {}).get('title') or (hello.get('serverInfo') or {}).get('name') or address)[:60]
         secret = encrypt(token, env['ENCRYPTION_KEY'], account_id) if token else None
     elif kind in CLOUDS:
@@ -1073,6 +1079,8 @@ def mcp_scope(tool):
     """One tool of an outside MCP server as the access view lists it, with why it is not offered."""
     if not tool['readOnly']:
         return {'name': tool['name'], 'offered': False, 'detail': 'Not offered: not marked read-only'}
+    if tool.get('openWorld', True):
+        return {'name': tool['name'], 'offered': False, 'detail': 'Not offered: may reach the open internet (openWorldHint is not false)'}
     if mcp_client.schema(tool['inputSchema']) is None:
         return {'name': tool['name'], 'offered': False, 'detail': 'Not offered: its arguments use a schema Cloudhop cannot check'}
     return {'name': tool['name'], 'offered': True, 'detail': 'Agent may use it (read-only)'}

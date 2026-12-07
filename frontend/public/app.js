@@ -38,7 +38,7 @@ const PLATFORM_KINDS = ['render', 'vercel', 'cloudflare', 'netlify', 'koyeb', 'r
 const CODE_KINDS = ['github_app', 'github_token', 'gitlab_token', 'bitbucket_token', 'azure_token'];
 // Per code host: display name, repo format, its CI, and where pipeline secrets go.
 const HOSTS = {
-  github: { name: 'GitHub', example: 'owner/repo', ci: 'GitHub Actions', secrets: 'In GitHub, open the repo Settings, then Secrets and variables, then Actions.' },
+  github: { name: 'GitHub', example: 'owner/repo', ci: 'GitHub Actions', secrets: 'In GitHub, open the repo Settings, then Environments, then cloudhop, and add both as environment secrets. Not repository secrets: any branch can read those.' },
   gitlab: { name: 'GitLab', example: 'group/project', ci: 'GitLab CI', secrets: 'In GitLab, open the project Settings, then CI/CD, then Variables. Mark both masked.' },
   bitbucket: { name: 'Bitbucket', example: 'workspace/repo', ci: 'Bitbucket Pipelines', secrets: 'In Bitbucket, open Repository settings. Turn on Pipelines, then add both under Repository variables, marked secured.' },
   azure: { name: 'Azure DevOps', example: 'organization/project/repo', ci: 'Azure Pipelines', secrets: 'In Azure DevOps, open the cloudhop pipeline (created on the first run), choose Edit, then Variables. Mark both secret.' },
