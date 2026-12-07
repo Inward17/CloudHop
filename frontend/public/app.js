@@ -780,19 +780,20 @@ function mcpAccessView(account, access) {
 
 function platformAccessView(account, access) {
   const name = KIND_NAMES[account.kind];
+  const secret = account.kind === 'firebase' ? 'key' : 'token';
   return [
     el('div', { className: 'access-facts' },
       accessFact('Reaches', `${access.scopes.length} ${access.scopes.length === 1 ? 'place' : 'places'}`),
-      accessFact('Token', access.expires ? `Expires ${new Date(access.expires).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })}` : 'No expiry reported')),
-    notice(BACKEND_KINDS.includes(account.kind) ? `Cloudhop uses this token only to list the ${name} projects your apps call. Sites never move to ${name}.` : `Platform projects use this token to find sites built from your repos and to move them to ${name}. Every move is planned first and needs your approval.`, 'info'),
+      accessFact(secret === 'key' ? 'Key' : 'Token', access.expires ? `Expires ${new Date(access.expires).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })}` : secret === 'key' ? 'Does not expire; rotate it in Google Cloud' : 'No expiry reported')),
+    notice(BACKEND_KINDS.includes(account.kind) ? `Cloudhop uses this ${secret} only to list the ${name} projects your apps call. Sites never move to ${name}.` : `Platform projects use this token to find sites built from your repos and to move them to ${name}. Every move is planned first and needs your approval.`, 'info'),
     el('div', { className: 'stack tight' },
-      text('h3', 'What the token reaches'),
+      text('h3', `What the ${secret} reaches`),
       access.scopes.length
         ? el('div', { className: 'access-list' }, el('table', {}, el('tbody', {}, ...access.scopes.map((scope) => el('tr', {},
           el('td', {}, scope.name), el('td', { className: 'num' }, text('span', scope.detail, 'badge')))))))
         : text('p', 'Nothing reported.', 'muted small')),
     access.note ? text('p', access.note, 'muted small') : null,
-    el('div', {}, externalLink(access.manageUrl, `Manage tokens on ${name}`)),
+    el('div', {}, externalLink(access.manageUrl, secret === 'key' ? 'Manage service account keys in Google Cloud' : `Manage tokens on ${name}`)),
   ];
 }
 
@@ -848,11 +849,11 @@ const ACCOUNT_TYPES = {
   mcp: [['mcp', 'MCP server', 'bolt', 'Read-only tools for the agent']],
 };
 
-function platformPane(kind, name, hint, tokenUrl, use = `Platform projects use this token to find sites built from your repos and to move them to ${name}.`) {
+function platformPane(kind, name, hint, tokenUrl, use = `Platform projects use this token to find sites built from your repos and to move them to ${name}.`, secret = 'token', secretLabel = 'API token') {
   return el('div', { className: 'stack' },
     notice(`${use} It is checked with ${name}, stored encrypted and never shown again.`, 'info'),
-    el('div', {}, externalLink(tokenUrl, `Create a ${name} token`)),
-    accountForm(kind, [['label', 'Name', { placeholder: 'Sandbox', required: false }], ['token', 'API token', { type: 'password' }, hint]], `Save ${name} account`, `${name} account saved, token encrypted.`));
+    el('div', {}, externalLink(tokenUrl, `Create a ${name} ${secret}`)),
+    accountForm(kind, [['label', 'Name', { placeholder: 'Sandbox', required: false }], ['token', secretLabel, { type: 'password' }, hint]], `Save ${name} account`, `${name} account saved, ${secret} encrypted.`));
 }
 
 function llmPane(kind, name, keysUrl) {
@@ -923,7 +924,7 @@ function addAccountDialog() {
     supabase: platformPane('supabase', 'Supabase', 'Personal access token from Account, Access tokens, with an expiry date. It acts as you in every organization.', 'https://supabase.com/dashboard/account/tokens',
       'Cloudhop lists the Supabase projects your apps call. The backend stays on Supabase when a site moves; copy its URL and anon key, never the service_role key, to public variables.'),
     firebase: platformPane('firebase', 'Firebase', 'Paste the whole JSON key of a service account that has only the Firebase Viewer role (IAM & Admin, Service accounts, Keys, Add key, JSON). It reaches every project where it has that role, read-only.', 'https://console.cloud.google.com/iam-admin/serviceaccounts',
-      'Cloudhop lists the Firebase projects your apps call, read-only. The backend stays on Firebase when a site moves: the web app config (apiKey, authDomain, projectId) is public and moves as plain variables, and the new domain goes in Authentication, Authorized domains. A service account key is never public; keep it out of site builds.'),
+      'Cloudhop lists the Firebase projects your apps call, read-only. The backend stays on Firebase when a site moves: the web app config (apiKey, authDomain, projectId) is public and moves as plain variables, and the new domain goes in Authentication, Authorized domains. A service account key is never public; keep it out of site builds.', 'service account key', 'Service account key (JSON)'),
     heroku: platformPane('heroku', 'Heroku', 'API key from Account settings, or an authorization from Applications with an expiry date. Heroku has no free dynos.', 'https://dashboard.heroku.com/account/applications'),
     cloudflare: platformPane('cloudflare', 'Cloudflare', 'API token from My Profile, API Tokens, with Cloudflare Pages Edit (and Zone DNS Read for domain checks). Limit it to one account and set an expiry date.', 'https://dash.cloudflare.com/profile/api-tokens'),
     ...Object.fromEntries(LLMS.map(([key, name, url]) => [key, llmPane(key, name, url)])),
