@@ -71,6 +71,20 @@ Resources:
                 Condition:
                   StringNotEquals:
                     'aws:ResourceTag/cloudhop-project': 'cloudhop-__NAME__'
+              # Tags can only be added while creating a resource or to this project's own resources. Otherwise the role
+              # could tag someone else's server into this project and then stop it or run commands on it.
+              - Effect: Deny
+                Action: ec2:CreateTags
+                Resource: '*'
+                Condition:
+                  StringNotEquals:
+                    'aws:ResourceTag/cloudhop-project': 'cloudhop-__NAME__'
+                    'ec2:CreateAction': ['RunInstances', 'CreateSecurityGroup', 'AllocateAddress', 'CreateVolume', 'CreateNetworkInterface', 'CreateKeyPair', 'ImportKeyPair']
+              # Cloudhop never copies disks, so other workloads' volumes and images cannot be copied or shared.
+              - Effect: Deny
+                Action: ['ec2:CreateSnapshot', 'ec2:CreateSnapshots', 'ec2:CopySnapshot', 'ec2:ModifySnapshotAttribute', 'ec2:CreateImage', 'ec2:CopyImage',
+                         'ec2:ModifyImageAttribute', 'ec2:CreateStoreImageTask', 'ec2:ExportImage', 'ec2:GetConsoleScreenshot', 'ec2:GetPasswordData']
+                Resource: '*'
               # Run commands only on this project's server, and only with the shell-script document.
               - Effect: Allow
                 Action: ssm:SendCommand

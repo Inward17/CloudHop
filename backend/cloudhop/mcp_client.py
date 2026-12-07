@@ -99,10 +99,14 @@ class Server:
             # The full name is what the server answers to; only the name shown to the model is shortened (agent_tools).
             if not isinstance(tool, dict) or not isinstance(tool.get('name'), str) or not 0 < len(tool['name']) <= 256:
                 continue
-            read_only = (tool.get('annotations') or {}).get('readOnlyHint') is True
+            annotations = tool.get('annotations') if isinstance(tool.get('annotations'), dict) else {}
+            read_only = annotations.get('readOnlyHint') is True
+            # MCP defaults openWorldHint to true. A tool that can reach any address could carry what the agent has read
+            # (repo files, logs) to someone else if text in that data steers the model, so only closed-world tools run.
+            open_world = annotations.get('openWorldHint') is not False
             found.append({'name': tool['name'], 'description': str(tool.get('description') or '')[:500],
                           'inputSchema': tool.get('inputSchema') if isinstance(tool.get('inputSchema'), dict) else {'type': 'object', 'properties': {}},
-                          'readOnly': read_only})
+                          'readOnly': read_only, 'openWorld': open_world})
         return found
 
     async def call(self, name, arguments):
@@ -182,7 +186,7 @@ async def agent_tools(servers):
                 # Shortened names could match; a tag from the full name keeps each one unique and the same every time.
                 name = f"{name[:57]}_{hashlib.sha256(tool['name'].encode()).hexdigest()[:6]}"
             arguments = schema(tool['inputSchema'])
-            if not tool['readOnly'] or arguments is None or any(other['name'] == name for other in offered):
+            if not tool['readOnly'] or tool['openWorld'] or arguments is None or any(other['name'] == name for other in offered):
                 continue
             offered.append({
                 'name': name, 'server': server, 'tool': tool['name'], 'schema': arguments,

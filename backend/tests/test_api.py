@@ -326,6 +326,14 @@ def test_only_the_newest_approved_run_moves_the_app_and_only_once(client, fake_h
     assert send({'event': 'switch_failed', 'cloud': 'aws', 'requestId': switch})['applied'] is True
     assert active()['active'] == 'aws'
 
+    # 'from' becomes the rollback target, so it must be the source the run was approved with.
+    switch = approved_run(project, 'switch', 'gcp', 'aws', at=5)
+    for wrong in ('xyz', 'hetzner', None):
+        forged = send({'event': 'switched', 'cloud': 'gcp', 'from': wrong, 'requestId': switch})
+        assert forged['applied'] is False and 'approved source' in forged['reason']
+    assert send({'event': 'switched', 'cloud': 'gcp', 'from': 'aws', 'requestId': switch})['applied'] is True, 'refusals do not use up the run'
+    assert dict(active())['previous'] == 'aws'
+
 
 def test_reported_addresses_must_be_a_public_server_address():
     from cloudhop.main import deployed_url

@@ -356,3 +356,12 @@ def test_clear_commands_use_the_rules_and_only_questions_or_unclear_requests_use
     monkeypatch.delenv('ANTHROPIC_API_KEY')
     assert ask(web, project_id, 'put it somewhere cheaper')['reply'].startswith('Try "deploy to aws"')
     assert len(fake.requests) == 4
+
+
+def test_platform_variable_values_never_reach_the_model():
+    from cloudhop.agent import _opening
+    site = {'platform': 'render', 'variables': [{'name': 'DATABASE_URL', 'secret': False, 'value': 'postgres://user:dummy-secret@db'},
+                                                {'name': 'API_KEY', 'secret': True, 'value': None}]}
+    text = _opening('why?', {'repo': 'o/r', 'clouds': [], 'hosting': {'current': site}})
+    assert 'dummy-secret' not in text
+    assert '"DATABASE_URL"' in text and '"API_KEY"' in text, 'names stay so the agent can still talk about them'

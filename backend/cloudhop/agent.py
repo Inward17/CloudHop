@@ -249,9 +249,19 @@ async def respond(task, project, access, activity, user_id, can_propose=True, ll
             await model.close()
 
 
+def _hosting_facts(site):
+    """The current site without variable values: those are often credentials and must not reach the model provider."""
+    if not isinstance(site, dict):
+        return site
+    variables = site.get('variables')
+    if isinstance(variables, list):
+        site = {**site, 'variables': [{'name': item.get('name'), 'secret': item.get('secret')} for item in variables if isinstance(item, dict)]}
+    return site
+
+
 def _opening(task, project):
     facts = {key: project.get(key) for key in ('repo', 'provider', 'kind', 'active', 'previous', 'portability', 'url', 'prUrl')}
-    facts.update(connectedClouds=list(project['clouds']), hostingNow=(project.get('hosting') or {}).get('current'))
+    facts.update(connectedClouds=list(project['clouds']), hostingNow=_hosting_facts((project.get('hosting') or {}).get('current')))
     return f'<project>{json.dumps(facts)}</project>\n\n{task}'
 
 
