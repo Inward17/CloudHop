@@ -606,3 +606,19 @@ dialog[open]::backdrop { animation: fade .2s ease-out; }
 /* What needs you breathes softly, so it is found without flashing. */
 @keyframes breathe { 50% { box-shadow: 0 0 0 6px transparent; } }
 .needs-dot.warn, .needs-dot.bad { animation: breathe 2.4s ease-in-out infinite; }
+
+/* Platform status */
+.status-row { display: flex; align-items: center; gap: 12px; }
+.status-row .grow { min-width: 0; }
+.status-row .row { gap: 8px; flex-wrap: wrap; }
+.status-logo { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 8px; background: var(--raised); border: 1px solid var(--line); color: var(--ink-2); }
+.status-row.trouble { box-shadow: inset 3px 0 0 var(--bad); padding-left: 10px; margin-left: -10px; border-radius: 4px; }
+.status-health { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.status-health > div { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.ops-row summary { grid-template-columns: 128px 120px minmax(0, 220px) minmax(0, 1fr); }
+.ops-row .log-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 640px) {
+  .ops-row summary { grid-template-columns: auto minmax(0, 1fr); }
+  .ops-row .log-source { display: block; grid-column: 1 / -1; }
+  .status-row > .pill { flex: none; }
+}

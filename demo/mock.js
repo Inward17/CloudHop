@@ -191,7 +191,47 @@ runs.storefront.push(
 );
 
 const methods = { github: false, adminToken: true, githubApp: false, openSignup: false };
-const me = { id: 'demo', login: 'demo-user', name: 'Demo User', email: null, avatarUrl: null, viaGithub: true, createdAt: start - 9 * DAY, lastLoginAt: start };
+// The demo user is also an operator, so the operator log page can be shown.
+const me = { id: 'demo', login: 'demo-user', name: 'Demo User', email: null, avatarUrl: null, viaGithub: true, createdAt: start - 9 * DAY, lastLoginAt: start, operator: true };
+
+// Sample platform statuses. The real backend reads each platform's public status page (backend/cloudhop/status.py).
+const STATUS_PLATFORMS = [
+  ['aws', 'AWS', 'Clouds', 'https://health.aws.amazon.com/health/status'], ['gcp', 'Google Cloud', 'Clouds', 'https://status.cloud.google.com'],
+  ['digitalocean', 'DigitalOcean', 'Clouds', 'https://status.digitalocean.com'], ['hetzner', 'Hetzner', 'Clouds', 'https://status.hetzner.com'],
+  ['hostinger', 'Hostinger', 'Clouds', 'https://statuspage.hostinger.com'], ['cloudflare', 'Cloudflare', 'Hosting', 'https://www.cloudflarestatus.com'],
+  ['vercel', 'Vercel', 'Hosting', 'https://www.vercel-status.com'], ['netlify', 'Netlify', 'Hosting', 'https://www.netlifystatus.com'],
+  ['render', 'Render', 'Hosting', 'https://status.render.com'], ['heroku', 'Heroku', 'Hosting', 'https://status.heroku.com'], ['flyio', 'Fly.io', 'Hosting', 'https://status.flyio.net'],
+  ['railway', 'Railway', 'Hosting', 'https://status.railway.com'], ['koyeb', 'Koyeb', 'Hosting', 'https://status.koyeb.com'], ['northflank', 'Northflank', 'Hosting', 'https://status.northflank.com'],
+  ['supabase', 'Supabase', 'Backends', 'https://status.supabase.com'], ['convex', 'Convex', 'Backends', 'https://status.convex.dev'], ['firebase', 'Firebase', 'Backends', 'https://status.firebase.google.com'],
+  ['github', 'GitHub', 'Code hosts', 'https://www.githubstatus.com'], ['gitlab', 'GitLab', 'Code hosts', 'https://status.gitlab.com'],
+  ['bitbucket', 'Bitbucket', 'Code hosts', 'https://bitbucket.status.atlassian.com'], ['azure', 'Azure DevOps', 'Code hosts', 'https://status.dev.azure.com'],
+  ['anthropic', 'Claude', 'AI providers', 'https://status.claude.com'], ['openai', 'OpenAI', 'AI providers', 'https://status.openai.com'], ['gemini', 'Google Gemini', 'AI providers', 'https://aistudio.google.com/status'],
+  ['mistral', 'Mistral', 'AI providers', 'https://status.mistral.ai'], ['groq', 'Groq', 'AI providers', 'https://groqstatus.com'], ['xai', 'xAI Grok', 'AI providers', 'https://status.x.ai'],
+  ['deepseek', 'DeepSeek', 'AI providers', 'https://status.deepseek.com'], ['together', 'Together AI', 'AI providers', 'https://status.together.ai'], ['openrouter', 'OpenRouter', 'AI providers', 'https://status.openrouter.ai'],
+];
+const NO_STATUS_API = ['hetzner', 'railway', 'gemini', 'xai', 'deepseek', 'together', 'openrouter'];
+const SAMPLE_TROUBLE = {
+  gcp: ['degraded', '1 open incident: Compute Engine'], netlify: ['maintenance', 'Scheduled maintenance in progress'], heroku: ['down', 'Issues with Apps'],
+};
+const STATUS_ALIASES = { cloudflare_pages: 'cloudflare', do_apps: 'digitalocean', github_pages: 'github', github_app: 'github', github_token: 'github', gitlab_token: 'gitlab', bitbucket_token: 'bitbucket', azure_token: 'azure' };
+function platformStatuses() {
+  const keys = new Set(STATUS_PLATFORMS.map(([key]) => key));
+  const names = [...projects.flatMap((item) => [item.provider, item.active, item.previous, item.hosting?.platform, ...Object.keys(item.clouds ?? {})]), ...accounts.map((item) => item.kind)];
+  const used = [...new Set(names.filter(Boolean).map((name) => STATUS_ALIASES[name] ?? name).filter((key) => keys.has(key)))].sort();
+  const platforms = STATUS_PLATFORMS.map(([key, name, group, page]) => {
+    const [state, description] = SAMPLE_TROUBLE[key] ?? (NO_STATUS_API.includes(key) ? ['unknown', 'No public status API. Open the status page.'] : ['up', 'All Systems Operational']);
+    return { key, name, group, page, state, description };
+  });
+  return { checkedAt: Date.now() - 2 * 60_000, platforms, used };
+}
+const opsLog = [
+  ['provider_error', 'GET /api/projects/storefront/status', 'GET api.github.com/repos/demo-org/storefront/actions/runs answered 502', { host: 'api.github.com', status: 502 }, 9],
+  ['slow_request', 'POST /api/analyze', 'Took 4210 ms', { status: 200, ms: 4210 }, 26],
+  ['exception', 'POST /api/projects/storefront/moves/m1/approve', 'HTTPStatusError: Client error 401 Unauthorized for url https://api.vercel.com/v9/projects', { note: 'unexpected error', frames: 'hosting.py:412 create_project < main.py:1480 run_move' }, 47],
+  ['request_failed', 'POST /api/projects/storefront/moves/m1/approve', 'Unhandled error', { status: 500, ms: 812 }, 47],
+  ['warning', null, 'scheduled job: token=[redacted] was rejected by gitlab.com', { level: 'WARNING' }, 180],
+  ['provider_error', null, 'GET api.render.com/v1/services answered 429', { host: 'api.render.com', status: 429 }, 340],
+].map(([kind, route, message, detail, minutesAgo], index) => ({ id: 100 - index, at: start - minutesAgo * 60_000, kind, route, message, detail }));
 const mcpTokens = [{ id: "mcp0", name: "Claude Desktop", createdAt: Date.now() - 3 * 86400000, lastUsedAt: Date.now() - 2 * 3600000 }];
 const sessions = [
   { id: 'current', agent: navigator.userAgent, createdAt: start, expiresAt: start + 7 * DAY, current: true },
@@ -239,9 +279,17 @@ function homeProject(item) {
 
 async function handle(method, path, query, body) {
   if (path === '/auth/methods') return methods;
+  if (path === '/health') return { ok: true, checks: { process: 'ok', database: 'ok', backgroundJobs: 'ok' }, lastJobRunAt: Date.now() - 3 * 60_000 };
   if (path === '/auth/login' && method === 'POST') { signedIn = true; return { ok: true }; }
   if (!signedIn) fail(401, 'Sign in required');
   if (path === '/auth/me') return { user: me, methods };
+  if (path === '/status/platforms') return platformStatuses();
+  if (path === '/ops/logs') {
+    const kind = query.get('kind');
+    const entries = opsLog.filter((entry) => !kind || entry.kind === kind);
+    const counts24h = opsLog.filter((entry) => entry.at > Date.now() - DAY).reduce((sum, entry) => ({ ...sum, [entry.kind]: (sum[entry.kind] ?? 0) + 1 }), {});
+    return { entries, counts24h, health: { backgroundJobs: 'ok', lastJobRunAt: Date.now() - 3 * 60_000 }, limits: { rows: 5000, days: 14, slowMs: 3000 } };
+  }
   if (path === '/profile' && method === 'GET') return { user: me, counts: { projects: projects.length, accounts: accounts.length }, sessions };
   if (path === '/profile' && method === 'PATCH') {
     if (!body.name?.trim()) fail(400, 'Enter a name');
