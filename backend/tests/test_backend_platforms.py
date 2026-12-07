@@ -75,7 +75,7 @@ def test_backend_accounts_are_not_hosting_targets(client, fake_hosts):
     assert save(client, 'supabase', 'sbp_0123456789abcdefghij').status_code == 201
     from cloudhop import hosting, main
     assert 'supabase' not in main.SITE_ACCOUNT and 'convex' not in main.SITE_ACCOUNT
-    assert 'supabase' not in hosting.PLATFORM_TARGETS and 'convex' not in hosting.PLATFORM_TARGETS
+    assert not {'supabase', 'convex', 'firebase'} & (set(main.SITE_ACCOUNT) | set(hosting.PLATFORM_TARGETS))
 
 
 def test_hosted_backends_are_detected_with_evidence_and_stay_portable():
@@ -96,3 +96,47 @@ def test_firebase_admin_still_needs_redesign_next_to_the_client_sdk():
     found = analyze_files([{'path': 'package.json', 'text': package}])
     tiers = {item['service']: item['tier'] for item in found['bindings']}
     assert tiers == {'Firebase client': 'auto', 'Firebase': 'redesign'}
+
+
+FIREBASE = 'firebase.googleapis.com/v1beta1'
+
+
+def service_account_key(**changes):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    return json.dumps({'type': 'service_account', 'project_id': 'shop-prod', 'client_email': 'cloudhop@shop-prod.iam.gserviceaccount.com',
+                       'private_key': pem, 'token_uri': 'https://oauth2.googleapis.com/token', **changes})
+
+
+def test_firebase_service_account_is_checked_and_lists_projects_read_only(client, fake_hosts):
+    hosts = fake_hosts({
+        'POST oauth2.googleapis.com/token': {'access_token': 'ya29.firebase-read', 'expires_in': 3600},
+        f'GET {FIREBASE}/projects': {'results': [{'projectId': 'shop-prod', 'displayName': 'Shop'}]},
+    })
+    # The key names another token address; Cloudhop must send the signed request to Google's only.
+    saved = save(client, 'firebase', service_account_key(token_uri='https://attacker.example/token'))
+    assert saved.status_code == 201, saved.text
+    assert not any('attacker.example' in call['url'] for call in hosts.calls)
+    exchange = next(call for call in hosts.calls if 'oauth2.googleapis.com' in call['url'])
+    assertion = dict(part.split('=', 1) for part in exchange['body'].split('&'))['assertion']
+    import base64
+    claims = json.loads(base64.urlsafe_b64decode(assertion.split('.')[1] + '=='))
+    assert claims['scope'] == 'https://www.googleapis.com/auth/firebase.readonly' and claims['aud'] == 'https://oauth2.googleapis.com/token'
+    assert claims['exp'] - claims['iat'] <= 3600
+    assert next(call for call in hosts.calls if FIREBASE in call['url'])['auth'] == 'Bearer ya29.firebase-read'
+    assert next(item for item in client.get('/api/accounts').json()['accounts'] if item['kind'] == 'firebase')['label'] == 'shop-prod'
+    access = client.get(f"/api/accounts/{saved.json()['id']}/access").json()
+    assert access['platform'] == 'firebase' and access['scopes'] == [{'name': 'Shop', 'detail': 'Project shop-prod'}]
+    assert 'never goes into a site build' in access['note']
+
+
+def test_firebase_refuses_keys_that_are_not_service_accounts_or_that_google_rejects(client, fake_hosts):
+    hosts = fake_hosts({'POST oauth2.googleapis.com/token': httpx.Response(400, json={'error': 'invalid_grant'})})
+    assert save(client, 'firebase', 'not json at all, just a long string').status_code == 400
+    assert save(client, 'firebase', service_account_key(type='authorized_user')).status_code == 400
+    assert save(client, 'firebase', service_account_key(private_key='-----BEGIN PRIVATE KEY-----\nbroken\n-----END PRIVATE KEY-----')).status_code == 400
+    assert not hosts.calls, 'bad keys are refused before any request'
+    assert save(client, 'firebase', service_account_key()).status_code == 400
+    assert not [item for item in client.get('/api/accounts').json()['accounts'] if item['kind'] == 'firebase']

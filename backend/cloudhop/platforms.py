@@ -1,14 +1,19 @@
 """Hosting platforms (Render, Vercel, Cloudflare, Netlify, Koyeb, Railway, Heroku, Fly.io, Northflank, DigitalOcean App Platform, Coolify)
-and backend platforms (Convex, Supabase), which are not move targets. Tokens are checked
+and backend platforms (Convex, Supabase, Firebase), which are not move targets. Tokens are checked
 against the platform, and shown on the Access view. Finding and moving sites lives in hosting.py.
 
 Each adapter: whoami(token) -> label, access(token) -> {kind: 'platform', ...}.
 """
 import asyncio
 import json
+import time
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from . import net
 from .errors import RepoError
+from .github import _b64url
 
 
 async def _get(url, token, missing_ok=False, headers=None, body=None):
@@ -308,7 +313,56 @@ class Supabase:
                        'https://supabase.com/dashboard/account/tokens')
 
 
+GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+
+
+class Firebase:
+    """Backend platform: lists the Firebase projects a service account can read. The saved secret is its JSON key;
+    each check signs a one-hour token request with read-only Firebase scope. The key's own token_uri is ignored."""
+    API = 'https://firebase.googleapis.com/v1beta1'
+    name = 'Firebase'
+
+    def _key(self, token):
+        try:
+            key = json.loads(token)
+            if key.get('type') != 'service_account' or not isinstance(key.get('client_email'), str):
+                raise ValueError
+            private = serialization.load_pem_private_key(str(key.get('private_key')).encode(), password=None)
+            if not isinstance(private, rsa.RSAPrivateKey):
+                raise ValueError
+            return key, private
+        except (ValueError, TypeError, AttributeError) as error:
+            raise RepoError(401, 'Paste the whole JSON key of a Google service account.') from error
+
+    async def access_token(self, token):
+        key, private = self._key(token)
+        now = int(time.time())
+        claims = {'iss': key['client_email'], 'scope': 'https://www.googleapis.com/auth/firebase.readonly', 'aud': GOOGLE_TOKEN_URL, 'iat': now, 'exp': now + 3600}
+        unsigned = '.'.join(_b64url(json.dumps(part, separators=(',', ':')).encode()) for part in ({'alg': 'RS256', 'typ': 'JWT'}, claims))
+        assertion = f'{unsigned}.{_b64url(private.sign(unsigned.encode(), padding.PKCS1v15(), hashes.SHA256()))}'
+        response = await net.client.post(GOOGLE_TOKEN_URL, data={'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer', 'assertion': assertion})
+        if not response.is_success:
+            raise RepoError(401, 'Google did not accept the service account key. It may be disabled or deleted.')
+        return key, response.json().get('access_token') or ''
+
+    async def projects(self, token):
+        key, access = await self.access_token(token)
+        return key, (await _get(f'{self.API}/projects?pageSize=100', access)).get('results') or []
+
+    async def whoami(self, token):
+        key, projects = await self.projects(token)
+        return key.get('project_id') or (projects[0].get('projectId') if projects else None) or 'Firebase'
+
+    async def access(self, token):
+        _key, projects = await self.projects(token)
+        return _access('firebase', [{'name': project.get('displayName') or project.get('projectId'), 'detail': f"Project {project.get('projectId')}"} for project in projects],
+                       'A service account reaches every project it was given a role in. Give it only Firebase Viewer. '
+                       'When a site moves, the web app config (apiKey, authDomain, projectId) is public and moves as plain variables; '
+                       'a service account key never goes into a site build or public variable.',
+                       'https://console.cloud.google.com/iam-admin/serviceaccounts')
+
+
 PLATFORMS = {'render': Render(), 'vercel': Vercel(), 'cloudflare': Cloudflare(), 'netlify': Netlify(), 'koyeb': Koyeb(), 'railway': Railway(), 'heroku': Heroku(), 'flyio': FlyIO(),
              'northflank': Northflank(), 'do_apps': DigitalOceanApps(), 'coolify': Coolify(),
-             'convex': Convex(), 'supabase': Supabase()}
+             'convex': Convex(), 'supabase': Supabase(), 'firebase': Firebase()}
 
