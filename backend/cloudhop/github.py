@@ -88,7 +88,13 @@ async def installation_owner(env, installation_id):
 
 
 async def fetch_manifests(repo, token=None):
+    """Public repos only. `token` is the server's own GitHub token, there to raise the rate limit; it may reach private
+    repos, and anyone signed in can ask for any repo here, so a repo that is not public is refused before reading."""
     owner, name = repo['owner'], repo['repo']
+    if token:
+        meta = await github_api(f'/repos/{owner}/{name}', token)
+        if meta.get('private') is not False or meta.get('visibility', 'public') != 'public':
+            raise RepoError(404, 'GitHub could not find that. Analyze reads public repos only; add a private repo as a project instead.')
     tree = await github_api(f'/repos/{owner}/{name}/git/trees/HEAD?recursive=1', token)
     chosen = select_manifests([entry for entry in tree['tree'] if entry['type'] == 'blob'])
 

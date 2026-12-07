@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ from .auth import (INSTALL_COOKIE, SESSION_COOKIE, STATE_COOKIE, _origin as auth
 from .errors import RepoError
 from .generate import (CLOUD_KINDS, bootstrap_for, cloud_access, cloud_account, cloud_config, deploy_issues, install_files, projects_using_cloud, trust_for,
                        validate_cloud_input)
-from .github import fetch_manifests, installation_owner, parse_repo
+from .github import fetch_manifests, github_api, installation_owner, parse_repo
 from . import hosting
 from .intent import proposal_for
 from .plans import rank_plans
@@ -124,12 +125,44 @@ def check_repo_allowed(account, repo):
         raise RepoError(404, 'That repo is not one you can reach through this GitHub App. Install it there or ask an owner.')
 
 
+# (account id, repo) -> when GitHub last confirmed the person can still push to it.
+_repo_access = {}
+REPO_ACCESS_SECONDS = 300
+WRITE_PERMISSIONS = ('admin', 'write')
+
+
+async def check_still_allowed(account, repo, user_id, cred):
+    """A GitHub App token reaches every repo the app is installed on, and the saved repo list only says what the person
+    could use at install time. People lose access later (removed from an org or a team), so ask GitHub again, as the
+    app, whether this GitHub user can still push here. Cached for a few minutes, since pages poll."""
+    if account['kind'] != 'github_app':
+        return
+    key = (account['id'], repo.lower())
+    if time.monotonic() - _repo_access.get(key, -REPO_ACCESS_SECONDS) < REPO_ACCESS_SECONDS:
+        return
+    user = db.one('SELECT login, github_id FROM users WHERE id = ?', user_id)
+    lost = RepoError(403, f'Your GitHub account can no longer push to {repo}, so Cloudhop will not use the GitHub App there for you. Ask an owner for write access.')
+    if not user or not user['github_id']:
+        raise lost
+    try:
+        permission = await github_api(f"/repos/{repo}/collaborators/{quote(user['login'], safe='')}/permission", cred['auth'].removeprefix('Bearer '))
+    except RepoError as error:
+        if error.status == 404:
+            raise lost from error
+        raise
+    # The login may have changed hands since this person last signed in; the answer must be about the same GitHub user.
+    if (permission.get('user') or {}).get('id') != user['github_id'] or permission.get('permission') not in WRITE_PERMISSIONS:
+        raise lost
+    _repo_access[key] = time.monotonic()
+
+
 async def project_access(row):
     """Everything needed to talk to a project's code host: the adapter, credentials and repo details."""
     account = get_row('accounts', row['account_id'], row['user_id'])
     check_repo_allowed(account, row['repo'])
     adapter = ADAPTERS[row['provider']]
     cred = await credentials_for(env, account)
+    await check_still_allowed(account, row['repo'], row['user_id'], cred)
     return adapter, cred, await adapter.repo_info(cred, row['repo'])
 
 
@@ -774,8 +807,10 @@ async def create_project(request: Request, session=Session):
     provider = provider_of(account['kind'])
     asked = parse_repo_for(provider, body.get('repo'))
     check_repo_allowed(account, asked)
+    cred = await credentials_for(env, account)
+    await check_still_allowed(account, asked, user_id, cred)
     # Fails early if the account cannot reach the repo, and uses the host's canonical spelling.
-    name = (await ADAPTERS[provider].repo_info(await credentials_for(env, account), asked))['repo']
+    name = (await ADAPTERS[provider].repo_info(cred, asked))['repo']
     if db.one('SELECT id FROM projects WHERE lower(repo) = lower(?) AND user_id = ?', name, user_id):
         raise RepoError(409, 'That repo is already added')
     project_id = str(uuid.uuid4())
