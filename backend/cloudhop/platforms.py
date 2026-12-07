@@ -1,13 +1,19 @@
-"""Hosting platforms (Render, Vercel, Cloudflare, Netlify, Koyeb, Railway, Heroku, Fly.io, Northflank, DigitalOcean App Platform, Coolify):
+"""Hosting platforms (Render, Vercel, Cloudflare, Netlify, Koyeb, Railway, Heroku, Fly.io, Northflank, DigitalOcean App Platform, Coolify)
+and backend platforms (Convex, Supabase, Firebase), which are not move targets. Tokens are checked
 against the platform, and shown on the Access view. Finding and moving sites lives in hosting.py.
 
 Each adapter: whoami(token) -> label, access(token) -> {kind: 'platform', ...}.
 """
 import asyncio
 import json
+import time
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from . import net
 from .errors import RepoError
+from .github import _b64url
 
 
 async def _get(url, token, missing_ok=False, headers=None, body=None):
@@ -264,6 +270,99 @@ class Coolify:
                        f"{json.loads(token)['url'].rstrip('/')}/security/api-tokens")
 
 
+class Convex:
+    """Backend platform: functions and database. Sites keep deploying from their own host; this checks the team token."""
+    API = 'https://api.convex.dev/v1'
+    name = 'Convex'
+
+    async def projects(self, token):
+        details = await _get(f'{self.API}/token_details', token)
+        if details.get('type') != 'teamToken' or not isinstance(details.get('teamId'), int):
+            raise RepoError(401, 'Use a Convex team access token (Team settings, Access tokens), not a project or deploy key.')
+        data = await _get(f"{self.API}/teams/{details['teamId']}/projects?limit=100", token)
+        return details, data.get('items') or []
+
+    async def whoami(self, token):
+        details, projects = await self.projects(token)
+        return (projects[0].get('teamSlug') if projects else None) or details.get('name') or 'Convex'
+
+    async def access(self, token):
+        _details, projects = await self.projects(token)
+        return _access('convex', [{'name': project.get('name') or project.get('slug'), 'detail': f"Project, production {project.get('prodDeploymentName') or 'not deployed'}"} for project in projects],
+                       'Convex team tokens can change every project and deployment in the team. Builds that run convex deploy need '
+                       'their own CONVEX_DEPLOY_KEY, kept secret on the site host; moving the site does not move the Convex backend.',
+                       'https://dashboard.convex.dev/team/settings/access-tokens')
+
+
+class Supabase:
+    """Backend platform: Postgres, auth and storage. Checks a personal access token and lists what it reaches."""
+    API = 'https://api.supabase.com/v1'
+    name = 'Supabase'
+
+    async def whoami(self, token):
+        orgs = await _get(f'{self.API}/organizations', token) or []
+        return (orgs[0].get('name') if orgs else None) or 'Supabase'
+
+    async def access(self, token):
+        orgs, projects = await asyncio.gather(_get(f'{self.API}/organizations', token), _get(f'{self.API}/projects', token))
+        names = {org.get('id'): org.get('name') for org in orgs or []}
+        return _access('supabase', [{'name': project.get('name') or project.get('id'), 'detail': f"Project in {names.get(project.get('organization_id')) or 'an organization'}, {project.get('region') or 'region unknown'}"}
+                                    for project in projects or []],
+                       'Supabase personal access tokens act as you in every organization. Set an expiry date. Keep the service_role key out of '
+                       'browser builds; only the anon key and project URL belong in public variables.',
+                       'https://supabase.com/dashboard/account/tokens')
+
+
+GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+
+
+class Firebase:
+    """Backend platform: lists the Firebase projects a service account can read. The saved secret is its JSON key;
+    each check signs a one-hour token request with read-only Firebase scope. The key's own token_uri is ignored."""
+    API = 'https://firebase.googleapis.com/v1beta1'
+    name = 'Firebase'
+
+    def _key(self, token):
+        try:
+            key = json.loads(token)
+            if key.get('type') != 'service_account' or not isinstance(key.get('client_email'), str):
+                raise ValueError
+            private = serialization.load_pem_private_key(str(key.get('private_key')).encode(), password=None)
+            if not isinstance(private, rsa.RSAPrivateKey):
+                raise ValueError
+            return key, private
+        except (ValueError, TypeError, AttributeError) as error:
+            raise RepoError(401, 'Paste the whole JSON key of a Google service account.') from error
+
+    async def access_token(self, token):
+        key, private = self._key(token)
+        now = int(time.time())
+        claims = {'iss': key['client_email'], 'scope': 'https://www.googleapis.com/auth/firebase.readonly', 'aud': GOOGLE_TOKEN_URL, 'iat': now, 'exp': now + 3600}
+        unsigned = '.'.join(_b64url(json.dumps(part, separators=(',', ':')).encode()) for part in ({'alg': 'RS256', 'typ': 'JWT'}, claims))
+        assertion = f'{unsigned}.{_b64url(private.sign(unsigned.encode(), padding.PKCS1v15(), hashes.SHA256()))}'
+        response = await net.client.post(GOOGLE_TOKEN_URL, data={'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer', 'assertion': assertion})
+        if not response.is_success:
+            raise RepoError(401, 'Google did not accept the service account key. It may be disabled or deleted.')
+        return key, response.json().get('access_token') or ''
+
+    async def projects(self, token):
+        key, access = await self.access_token(token)
+        return key, (await _get(f'{self.API}/projects?pageSize=100', access)).get('results') or []
+
+    async def whoami(self, token):
+        key, projects = await self.projects(token)
+        return key.get('project_id') or (projects[0].get('projectId') if projects else None) or 'Firebase'
+
+    async def access(self, token):
+        _key, projects = await self.projects(token)
+        return _access('firebase', [{'name': project.get('displayName') or project.get('projectId'), 'detail': f"Project {project.get('projectId')}"} for project in projects],
+                       'A service account reaches every project it was given a role in. Give it only Firebase Viewer. '
+                       'When a site moves, the web app config (apiKey, authDomain, projectId) is public and moves as plain variables; '
+                       'a service account key never goes into a site build or public variable.',
+                       'https://console.cloud.google.com/iam-admin/serviceaccounts')
+
+
 PLATFORMS = {'render': Render(), 'vercel': Vercel(), 'cloudflare': Cloudflare(), 'netlify': Netlify(), 'koyeb': Koyeb(), 'railway': Railway(), 'heroku': Heroku(), 'flyio': FlyIO(),
-             'northflank': Northflank(), 'do_apps': DigitalOceanApps(), 'coolify': Coolify()}
+             'northflank': Northflank(), 'do_apps': DigitalOceanApps(), 'coolify': Coolify(),
+             'convex': Convex(), 'supabase': Supabase(), 'firebase': Firebase()}
 
