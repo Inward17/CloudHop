@@ -138,7 +138,8 @@ def test_status_route_takes_no_url_from_the_user(client, fake_hosts):
 def test_redaction_removes_secrets_tokens_and_env_values(monkeypatch):
     monkeypatch.setenv('STRIPE_SECRET_KEY', 'live-value-that-must-not-leak')
     samples = {
-        'Authorization: Bearer abcdefghijklmnop1234': 'abcdefghijklmnop1234',
+        # Fake values are built at run time so secret scanners do not flag the test file.
+        'Authorization: Bearer ' + 'fake' * 5: 'fake' * 5,
         'token=ghp_' + 'A' * 36: 'ghp_' + 'A' * 36,
         '{"client_secret": "s3cr3t-value"}': 's3cr3t-value',
         'password=hunter22&user=bob': 'hunter22',
@@ -146,7 +147,7 @@ def test_redaction_removes_secrets_tokens_and_env_values(monkeypatch):
         'connect to postgres://app:Sup3rPass@db.internal/prod': 'Sup3rPass',
         'key sk-ant-api03-' + 'z' * 30: 'sk-ant-api03-',
         'aws AKIAABCDEFGHIJKLMNOP': 'AKIAABCDEFGHIJKLMNOP',
-        'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl': 'eyJhbGciOiJIUzI1NiJ9',
+        'jwt ' + '.'.join(['eyJ' + 'x' * 16, 'eyJ' + 'y' * 16, 'z' * 16]): 'eyJ' + 'x' * 16,
         '-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----': 'MIIEvQ',
         'value was live-value-that-must-not-leak': 'live-value-that-must-not-leak',
         'the server key test-encryption-key-0123456789abcdef leaked': 'test-encryption-key',
