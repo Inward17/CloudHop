@@ -79,13 +79,20 @@ async def _call(method, url, token, body=None, ok_missing=False, form=None, head
         # Network trouble (timeouts, refused or dropped connections). The message names the host only, never the token.
         raise PlatformUnavailable(urlsplit(url).hostname) from error
     if response.is_success:
-        return response.json() if response.content else {}
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except ValueError:
+            raise PlatformError(502, '', f'{urlsplit(url).hostname} sent an answer that is not JSON') from None
     if ok_missing and response.status_code == 404:
         return None
     try:
         detail = response.json()
     except ValueError:
         detail = {}
+    if not isinstance(detail, dict):
+        detail = {}  # Some platforms answer errors with a list or a plain string.
     error = detail.get('error') if isinstance(detail.get('error'), dict) else {}
     errors = detail.get('errors') if isinstance(detail.get('errors'), list) else []
     message = error.get('message') or (errors[0].get('message') if errors and isinstance(errors[0], dict) else None) or detail.get('message')

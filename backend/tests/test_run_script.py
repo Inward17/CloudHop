@@ -58,7 +58,7 @@ exit 0
     'curl': '''
 if printf '%s ' "$@" | grep -q 'http_code'; then
   url="${!#}"
-  if [ -n "${HEALTH_FAIL:-}" ] && [[ "$url" == *"$HEALTH_FAIL"* ]]; then echo 503; else echo 200; fi
+  if [ -n "${HEALTH_FAIL:-}" ] && [[ "$url" == *"$HEALTH_FAIL"* ]]; then echo "${HEALTH_CODE:-503}"; else echo 200; fi
   exit 0
 fi
 if printf '%s ' "$@" | grep -q testIamPermissions; then echo '{"permissions":["compute.instances.create","compute.instances.delete"]}'; exit 0; fi
@@ -183,6 +183,21 @@ def test_rollback_stops_the_current_cloud_and_starts_the_previous_one(setup):
     stop = at(result['log'], ['gcloud compute ssh', 'docker compose ps --services'])
     at(result['log'], ['aws ssm send-command', 'docker compose up -d'], stop)
     assert result['reports'][-1]['event'] == 'rolled_back'
+
+
+def test_rollback_that_fails_its_health_check_restarts_the_app_where_it_was(setup):
+    result = run(setup(), 'run.sh', ['rollback', 'aws', 'gcp'], HEALTH_FAIL='203-0-113-10')
+    assert result['status'] != 0
+    stop_new = at(result['log'], ['aws ssm send-command', 'docker compose ps --services'], at(result['log'], ['curl', 'http_code']))
+    at(result['log'], ['gcloud compute ssh', 'docker compose up -d'], stop_new)
+    assert not [report for report in result['reports'] if report['event'] == 'rolled_back']
+
+
+def test_a_404_or_401_page_is_not_a_healthy_deploy(setup):
+    for code in ('404', '401'):
+        result = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], HEALTH_FAIL='203-0-113-10', HEALTH_CODE=code)
+        assert result['status'] != 0, code
+        assert not [report for report in result['reports'] if report['event'] == 'deployed'], code
 
 
 def test_destroy_and_report_do_what_they_say(setup):

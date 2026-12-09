@@ -6,7 +6,7 @@ import pytest
 
 # Settings for every test, before the app module reads them.
 os.environ.update({
-    'ENCRYPTION_KEY': 'test-encryption-key-0123456789abcdef',
+    'ENCRYPTION_KEY': '0123456789abcdef' * 4,
     'PUBLIC_URL': 'http://localhost:5173',
     'ADMIN_TOKEN': 'test-admin-token',
     'DATABASE_PATH': ':memory:',
@@ -51,3 +51,9 @@ def fake_hosts():
         net.use(httpx.MockTransport(hosts.handler))
         return hosts
     return install
+
+
+@pytest.fixture(autouse=True)
+def fresh_github_caches():
+    from cloudhop import github
+    github._manifests.clear()
