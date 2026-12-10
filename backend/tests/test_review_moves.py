@@ -5,13 +5,16 @@ import json
 
 import httpx
 import pytest
-from test_hosting import ORIGIN, client, fresh_db, routes, setup_project  # noqa: F401 - fixtures
+import test_hosting
+from test_hosting import ORIGIN, routes, setup_project
 
 from cloudhop import db, hosting, main, providers
 
+client, fresh_db = test_hosting.client, test_hosting.fresh_db  # The same fixtures, used by name.
 
-def approve(client, project, move_id):
-    return client.post(f'/api/projects/{project}/moves/{move_id}/approve', json={'approved': True, 'secretsMode': 'manual'}, headers=ORIGIN)
+
+def approve(http, project, move_id):
+    return http.post(f"/api/projects/{project}/moves/{move_id}/approve", json={'approved': True, 'secretsMode': 'manual'}, headers=ORIGIN)
 
 
 def test_only_one_move_runs_at_a_time(client, fake_hosts):
