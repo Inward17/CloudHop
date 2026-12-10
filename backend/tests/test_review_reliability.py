@@ -73,6 +73,39 @@ def test_the_daily_refresh_catches_up_after_a_missed_tick_runs_once_a_day_and_wa
     assert db.one("SELECT requested_by FROM runs WHERE action = 'report'")['requested_by'] == 'cloudhop'
 
 
+def test_a_daily_refresh_that_never_reports_back_is_asked_for_again_and_one_that_did_is_done(monkeypatch):
+    db.run("INSERT INTO users (id, login, created_at, last_login_at) VALUES ('u1', 'octo', 1, 1)")
+    add_project('u1')
+    db.run('DELETE FROM runs')
+    db.run("UPDATE projects SET report_hash = ?", main.sha256('report-token'))
+    row = db.one('SELECT * FROM projects')
+    adapter = FakeAdapter()
+
+    async def access(_row):
+        return adapter, {}, {}
+    monkeypatch.setattr(main, 'project_access', access)
+    day = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    clock = {'now': day.replace(hour=6, minute=1)}
+    monkeypatch.setattr(main, 'now_ms', lambda: int(clock['now'].timestamp() * 1000))
+
+    def tick(hour, minute=0):
+        clock['now'] = day.replace(hour=hour, minute=minute)
+        asyncio.run(main.daily_report(row, clock['now']))
+
+    tick(6, 1)
+    tick(7)
+    assert len(adapter.triggered) == 1, 'still waiting for the first request'
+    tick(9)
+    assert len(adapter.triggered) == 2, 'the unanswered request is given up and asked again'
+    request_id = adapter.triggered[-1]['request']
+    client = TestClient(main.app, base_url='http://localhost:5173')
+    sent = client.post('/api/report', json={'event': 'report', 'cloud': 'aws', 'requestId': request_id}, headers={'Authorization': 'Bearer report-token'})
+    assert sent.status_code == 200
+    assert db.one('SELECT status FROM runs WHERE id = ?', request_id)['status'] == 'reported'
+    tick(15)
+    assert len(adapter.triggered) == 2, 'answered, so done for the day'
+
+
 def test_an_installation_on_a_later_page_is_still_found(fake_hosts):
     def installations(request):
         page = int(request.url.params.get('page', 1))
