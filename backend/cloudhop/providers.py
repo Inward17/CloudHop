@@ -136,6 +136,27 @@ def _variables(inputs):
 # {kind: 'code', selection, owner, repos: [{name, access}], total, more, permissions, scopes, expires, note, manageUrl}.
 
 
+LOG_TAIL = 256_000
+
+
+async def log_tail(url, headers, keep=LOG_TAIL, timeout=60):
+    """Status and the last `keep` bytes of a job log, streamed: a log can be hundreds of MB and only its end matters."""
+    async def read():
+        async with net.client.stream('GET', url, headers=headers, follow_redirects=True, timeout=30) as answer:
+            if not answer.is_success:
+                return answer.status_code, ''
+            tail = bytearray()
+            async for chunk in answer.aiter_bytes():
+                tail += chunk
+                if len(tail) > 2 * keep:
+                    del tail[:-keep]
+            return answer.status_code, bytes(tail[-keep:]).decode('utf-8', 'replace')
+    try:
+        return await asyncio.wait_for(read(), timeout)
+    except asyncio.TimeoutError:
+        return 504, ''
+
+
 class GitHub:
     API = 'https://api.github.com'
 
@@ -211,10 +232,10 @@ class GitHub:
             return 'No job failed in this run.'
         steps = ', '.join(step['name'] for step in job.get('steps', []) if step.get('conclusion') == 'failure')
         # The log endpoint redirects to storage; httpx drops the token when the host changes.
-        answer = await net.client.get(f"{self.API}/repos/{repo}/actions/jobs/{job['id']}/logs", headers={'Authorization': cred['auth']}, follow_redirects=True)
-        if not answer.is_success:
-            return f"Failed job: {job['name']}. Failed steps: {steps or 'unknown'}. The log could not be read (HTTP {answer.status_code})."
-        return f"Failed job: {job['name']}\nFailed steps: {steps or 'unknown'}\n\n" + '\n'.join(answer.text.splitlines()[-300:])[-20000:]
+        status, tail = await log_tail(f"{self.API}/repos/{repo}/actions/jobs/{job['id']}/logs", {'Authorization': cred['auth']})
+        if status != 200:
+            return f"Failed job: {job['name']}. Failed steps: {steps or 'unknown'}. The log could not be read (HTTP {status})."
+        return f"Failed job: {job['name']}\nFailed steps: {steps or 'unknown'}\n\n" + '\n'.join(tail.splitlines()[-300:])[-20000:]
 
     async def list_repos(self, cred, account):
         if account['kind'] == 'github_app':
