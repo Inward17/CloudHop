@@ -1228,6 +1228,11 @@ def platform_accounts(user_id):
     return [row for row in db.all('SELECT * FROM accounts WHERE user_id = ? ORDER BY created_at', user_id) if row['kind'] in SITE_ACCOUNT]
 
 
+def site_key(site):
+    """What identifies a site: the same id can exist in two Northflank projects or two Cloudflare accounts."""
+    return tuple(site.get(key) for key in ('platform', 'accountId', 'scope', 'id'))
+
+
 def set_hosting(row, update):
     """Merges into the stored hosting, read again under the lock: callers hold `row` across slow platform calls (a move
     for minutes), so merging into their copy would undo a pause or a move that finished meanwhile. `update` is a dict,
@@ -1667,7 +1672,7 @@ async def pause_site(project_id: str, request: Request, session=Session):
         # A move may have finished meanwhile and shifted this site from current to previous: mark it where it is now,
         # with what the platform's pause recorded on it (Heroku keeps the dyno count to restore).
         return {slot: {**value, **site, 'paused': True} for slot in ('current', 'previous')
-                if (value := stored.get(slot)) and (value.get('platform'), value.get('id')) == (site['platform'], site.get('id'))}
+                if (value := stored.get(slot)) and site_key(value) == site_key(site)}
     set_hosting(row, paused)
     report(row['id'], 'paused', {'platform': site['platform'], 'name': site['name'], 'by': session['user']['login']})
     return {'paused': True}

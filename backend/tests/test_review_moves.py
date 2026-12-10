@@ -104,3 +104,22 @@ def test_reports_that_change_nothing_are_capped_per_hour(client, fake_hosts):
     db.batch([('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', ('p9', main.now_ms(), 'report', '{}'))] * main.REPORTS_PER_HOUR)
     sent = client.post('/api/report', json={'event': 'report', 'cloud': 'aws'}, headers={'Authorization': 'Bearer report-token'})
     assert sent.status_code == 429
+
+
+def test_pausing_marks_only_the_site_with_the_same_scope(client, fake_hosts, monkeypatch):
+    fake_hosts(routes())
+    project, _, _ = setup_project(client)
+    current = {'platform': 'northflank', 'id': 'web', 'scope': 'proj-new', 'accountId': 'a1', 'name': 'web'}
+    previous = {**current, 'scope': 'proj-old'}
+    db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps({'current': current, 'previous': previous}), project)
+    db.run("INSERT INTO accounts (id, user_id, kind, label, data, created_at) SELECT 'a1', user_id, 'northflank', 'nf', '{}', 1 FROM projects WHERE id = ?", project)
+
+    async def pause(_token, _site):
+        return None
+    monkeypatch.setattr(hosting.SITES['northflank'], 'pause', pause)
+    monkeypatch.setattr(main, 'platform_token', lambda _account: 'token')
+    monkeypatch.setitem(hosting.PLATFORM_TARGETS['northflank'], 'pause', True)
+    assert client.post(f'/api/projects/{project}/hosting/pause', json={'which': 'previous', 'approved': True}, headers=ORIGIN).status_code == 200
+    stored = json.loads(db.one('SELECT hosting FROM projects WHERE id = ?', project)['hosting'])
+    assert stored['previous']['paused'] is True
+    assert stored['current'] == current, 'the other project with the same service id is left alone'
