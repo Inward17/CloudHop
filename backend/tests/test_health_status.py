@@ -246,6 +246,22 @@ def test_operator_log_is_bounded(monkeypatch):
     assert db.one('SELECT COUNT(*) AS n FROM ops_log')['n'] == 40
 
 
+def test_old_entries_expire_without_the_background_job(monkeypatch):
+    # CLOUDHOP_SCHEDULER=off (as in these tests): prune() never runs, yet nothing older than RETENTION_DAYS is kept or shown.
+    oplog.record('warning', 'old')
+    db.run('UPDATE ops_log SET at = ?', main.now_ms() - (oplog.RETENTION_DAYS + 1) * main.DAY)
+    assert [entry['message'] for entry in oplog.entries()] == [], 'hidden even before a write deletes it'
+    oplog.record('warning', 'new')
+    assert [row['message'] for row in db.all('SELECT message FROM ops_log')] == ['new']
+
+
+def test_operators_can_be_listed_by_github_id():
+    from cloudhop.auth import is_operator
+    user = {'id': 'u1', 'github_id': 4242, 'login': 'renamed'}
+    assert is_operator({'OPERATOR_GITHUB_USERS': '4242'}, user)
+    assert not is_operator({'OPERATOR_GITHUB_USERS': 'someone-else'}, user)
+
+
 def test_status_cache_expires(fake_hosts, monkeypatch):
     hosts = fake_hosts(STATUS_ROUTES)
     asyncio.run(status.platform_statuses())

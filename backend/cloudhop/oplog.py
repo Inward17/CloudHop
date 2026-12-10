@@ -61,18 +61,24 @@ def record(kind, message, route=None, **detail):
         with db.locked():
             row_id = db.conn().execute('INSERT INTO ops_log (at, kind, route, message, detail) VALUES (?, ?, ?, ?, ?)',
                                        (now_ms(), kind, redact(route) if route else None, redact(message), json.dumps(clean))).lastrowid
-            # Bounded by size: drop the oldest rows past MAX_ROWS. The id is the primary key, so this is cheap.
-            db.conn().execute('DELETE FROM ops_log WHERE id <= ?', (row_id - MAX_ROWS,))
+            # Bounded by size and age on every write, so the limits hold even with the background job turned off
+            # (CLOUDHOP_SCHEDULER=off). At most MAX_ROWS rows, so the age delete stays cheap.
+            db.conn().execute('DELETE FROM ops_log WHERE id <= ? OR at < ?', (row_id - MAX_ROWS, cutoff(now_ms())))
     except Exception:  # noqa: BLE001 - see docstring
         pass
 
 
+def cutoff(now):
+    return now - RETENTION_DAYS * 24 * 3600 * 1000
+
+
 def prune(now):
-    db.run('DELETE FROM ops_log WHERE at < ?', now - RETENTION_DAYS * 24 * 3600 * 1000)
+    db.run('DELETE FROM ops_log WHERE at < ?', cutoff(now))
 
 
 def entries(kind=None, before=None, limit=100):
-    sql, args = 'SELECT * FROM ops_log WHERE 1 = 1', []
+    # Never shows entries past RETENTION_DAYS, even before anything has deleted them.
+    sql, args = 'SELECT * FROM ops_log WHERE at >= ?', [cutoff(now_ms())]
     if kind:
         sql, args = sql + ' AND kind = ?', [*args, kind]
     if before:
