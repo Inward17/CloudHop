@@ -262,13 +262,18 @@ async def check_site(project):
 
 
 DAILY_REPORT_HOUR = 6
+REPORT_WAIT_MS = 2 * 3600 * 1000  # How long a daily refresh may take before it is asked for again.
 
 
 async def daily_report(row, when):
     """The daily data refresh, from DAILY_REPORT_HOUR (UTC) on: any later tick that day catches up if one was missed.
     Like an action the user approves, it waits while another run is going and reserves its slot, so it never races one."""
     day_start = int(when.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
-    if db.one("SELECT 1 FROM runs WHERE project_id = ? AND action = 'report' AND at >= ? AND status != 'failed'", row['id'], day_start):
+    now = int(when.timestamp() * 1000)
+    # A request the pipeline never answered (a restart before dispatch, a run that died) is given up after a while,
+    # so a later tick that day asks again instead of counting it as done.
+    db.run("UPDATE runs SET status = 'failed' WHERE project_id = ? AND action = 'report' AND status = 'requested' AND at < ?", row['id'], now - REPORT_WAIT_MS)
+    if db.one("SELECT 1 FROM runs WHERE project_id = ? AND action = 'report' AND at >= ? AND status IN ('requested', 'reported')", row['id'], day_start):
         return
     adapter, cred, info = await project_access(row)
     if any(run['status'] != 'completed' for run in await adapter.runs(cred, row['repo'])):
@@ -413,6 +418,9 @@ async def receive_report(request: Request):
     if len(raw) > 20_000:
         raise RepoError(413, 'Report too large')
     if body['event'] not in STATE_EVENTS:
+        if body['event'] == 'report' and isinstance(body.get('requestId'), str) and body['requestId']:
+            # The daily refresh this answers is done; see daily_report.
+            db.run("UPDATE runs SET status = 'reported' WHERE id = ? AND project_id = ? AND action = 'report' AND status IN ('requested', 'failed')", body['requestId'], row['id'])
         db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), body['event'], raw)
         return {'ok': True}
     # Moving the active-cloud pointer needs the approved run this report belongs to: the newest one for the project,
