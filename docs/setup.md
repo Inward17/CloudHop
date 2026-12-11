@@ -102,6 +102,14 @@ The `Dockerfile` is the starting point. The plan: one FastAPI server serves the 
 
 Losing `ENCRYPTION_KEY` makes saved tokens unreadable. GitHub App accounts keep working.
 
+### Health check and operator log
+
+`GET /api/health` needs no sign-in, for a load balancer or uptime monitor. It answers 200 when the process is up, the database answers a query and the background job is running, and 503 otherwise, with one word per check: `{"ok": true, "checks": {"process": "ok", "database": "ok", "backgroundJobs": "ok"}, "lastJobRunAt": ...}`. `backgroundJobs` is `starting` until the first 5-minute run, `late` after two missed runs, `stopped` if the job ended, and `off` with `CLOUDHOP_SCHEDULER=off`.
+
+The Operator log page (`#/ops`, API `GET /api/ops/logs`) shows problems in Cloudhop itself: failed requests (5xx), exceptions, errors and rate limits from the platforms Cloudhop calls, warnings from the background job, and requests slower than 3 seconds. Only operators see it: set `OPERATOR_GITHUB_USERS` to a comma-separated list of GitHub user ids (safer: a renamed login can be claimed by someone else) or logins. The local admin is an operator while `ADMIN_TOKEN` sign-in is allowed. Secrets, tokens and env values are removed before an entry is stored, request query strings are never kept, and the log holds the newest 5,000 entries. Entries older than 14 days are deleted whenever the log is written or read, when Cloudhop starts, and by the daily background job; until one of those happens an expired entry can stay in the database, but it is never shown.
+
+The Platform status page (`#/status`, API `GET /api/status/platforms`) shows each supported platform's public status page, read on the server from a fixed list in `backend/cloudhop/status.py` and cached for 5 minutes. Platforms with no public status API (Hetzner, Railway, Google Gemini, xAI, DeepSeek, Together AI, OpenRouter) show a link instead.
+
 ## Demo on GitHub Pages
 
 The Demo workflow builds `demo/` with the dashboard from `frontend/public` and publishes it when those folders change on `main`: the landing page at https://inward17.github.io/CloudHop/ and the demo dashboard at https://inward17.github.io/CloudHop/demo/. On the published landing page, "Get started" and "Try the demo" open the demo. Build it yourself:

@@ -381,6 +381,8 @@ function setPage(section, ...nodes) {
       link('#/accounts', 'users', 'Accounts', 'accounts'),
       link('#/analyze', 'chart', 'Analyze a repo', 'analyze'),
       link('#/logs', 'activity', 'Logs', 'logs'),
+      link('#/status', 'gauge', 'Platform status', 'status'),
+      user?.operator ? link('#/ops', 'alert', 'Operator log', 'ops') : null,
       recent.length ? text('div', 'Projects', 'nav-label') : null,
       recent,
       el('div', { className: 'nav-foot' },
@@ -429,6 +431,8 @@ async function openPalette() {
     { iconName: 'users', label: 'Accounts', hint: 'Page', go: '#/accounts' },
     { iconName: 'user', label: 'Your profile', hint: 'Page', go: '#/profile' },
     { iconName: 'chart', label: 'Analyze a repo', hint: 'Page', go: '#/analyze' },
+    { iconName: 'gauge', label: 'Platform status', hint: 'Page', go: '#/status' },
+    ...(user?.operator ? [{ iconName: 'alert', label: 'Operator log', hint: 'Page', go: '#/ops' }] : []),
     { iconName: 'plus', label: 'New project', hint: 'Action', go: '#/projects?new' },
     { iconName: 'plus', label: 'Add an account', hint: 'Action', go: '#/accounts?add' },
     ...projectsCache.map((item) => ({ iconName: 'folder', label: item.repo, hint: item.active ? `Live on ${CLOUD_NAMES[item.active]}` : 'Project', go: `#/p/${item.id}` })),
@@ -620,6 +624,7 @@ async function renderHome(welcome = false) {
       actions: [el('button', { onclick: () => { location.hash = '#/projects?new'; } }, icon('plus', 16), 'New project')],
     }),
     needsYouCard(projects),
+    platformAlert(),
     el('div', { className: 'grid grid-4' },
       kpi('folder', 'Projects', String(projects.length), text('div', `${accounts.length} connected accounts`, 'kpi-foot')),
       kpi('bolt', 'Live apps', String(live.length), text('div', live.length ? live.map((project) => CLOUD_NAMES[project.active]).join(', ') : 'Nothing deployed yet', 'kpi-foot')),
@@ -2263,6 +2268,129 @@ async function renderHosting(data) {
   if (move?.status === 'running') movePoll = setTimeout(() => { if (location.hash.startsWith(`#/p/${project.id}`)) renderProject(project.id, 'hosting'); }, 3000);
 }
 
+/* Platform status and the operator log */
+
+const STATE_LOOK = { up: ['Operational', 'ok'], maintenance: ['Maintenance', 'info'], degraded: ['Degraded', 'warn'], down: ['Down', 'bad'], unknown: ['Not checked', ''] };
+const TROUBLE = ['degraded', 'down'];
+
+// Filled in once the statuses arrive; stays empty when every platform the user depends on is fine.
+function platformAlert() {
+  const slot = el('div', { ariaLive: 'polite' });
+  api('/status/platforms').then(({ platforms, used }) => {
+    const hit = platforms.filter((item) => used.includes(item.key) && TROUBLE.includes(item.state));
+    if (!hit.length || !document.body.contains(slot)) return;
+    slot.replaceChildren(notice(el('span', {}, `${hit.map((item) => `${item.name} is ${STATE_LOOK[item.state][0].toLowerCase()}`).join(', ')}. Your projects use ${hit.length === 1 ? 'it' : 'them'}, so deploys and moves there may fail. `,
+      el('a', { href: '#/status' }, 'See platform status'))));
+  }).catch(() => {});
+  return slot;
+}
+
+function statusRow(item, used) {
+  const [label, tone] = STATE_LOOK[item.state] ?? STATE_LOOK.unknown;
+  const mine = used.includes(item.key);
+  return el('li', { className: `status-row${mine && TROUBLE.includes(item.state) ? ' trouble' : ''}` },
+    el('span', { className: 'status-logo' }, brandLogo(item.key, 18) ?? icon('cloud', 16)),
+    el('div', { className: 'grow' },
+      el('div', { className: 'row' }, text('strong', item.name), mine ? pill('You use this', 'brand') : null),
+      text('div', item.description, 'muted small')),
+    pill(label, tone),
+    el('a', { href: item.page, target: '_blank', rel: 'noopener noreferrer', className: 'small', ariaLabel: `${item.name} status page` }, icon('external', 14)));
+}
+
+async function renderStatus() {
+  currentProject = null;
+  const onPage = navLive();
+  const [platformData, health] = await Promise.all([api('/status/platforms'), fetch('/api/health').then((response) => response.json()).catch(() => null)]);
+  if (!onPage()) return;
+  const { platforms, used, checkedAt } = platformData;
+  const trouble = platforms.filter((item) => used.includes(item.key) && TROUBLE.includes(item.state));
+  const groups = [...new Set(platforms.map((item) => item.group))];
+  // Within a group: platforms with trouble first, then the ones you use, then by name.
+  const rank = (item) => (TROUBLE.includes(item.state) ? 0 : 2) + (used.includes(item.key) ? 0 : 1);
+  const jobs = { ok: ['Running', 'ok'], starting: ['Starting', 'info'], off: ['Off', ''], late: ['Late', 'warn'], stopped: ['Stopped', 'bad'] };
+  const refresh = el('button', { className: 'ghost small' }, icon('refresh', 14), 'Refresh');
+  refresh.onclick = action(refresh, () => renderStatus());
+  setPage('status',
+    pageHead({
+      title: 'Platform status',
+      subtitle: text('p', `From each platform's public status page, checked every 5 minutes. Last checked ${ago(checkedAt)}.`, 'muted'),
+      actions: [refresh],
+    }),
+    trouble.length ? notice(`${trouble.map((item) => item.name).join(', ')} ${trouble.length === 1 ? 'has' : 'have'} problems, and your projects use ${trouble.length === 1 ? 'it' : 'them'}. Deploys, moves and checks there may fail until ${trouble.length === 1 ? 'it recovers' : 'they recover'}.`) : null,
+    el('section', { className: 'card' },
+      cardHead('Cloudhop', 'This server', health ? pill(health.ok ? 'Healthy' : 'Problem', health.ok ? 'ok' : 'bad') : pill('Not reachable', 'bad')),
+      health ? el('div', { className: 'status-health' },
+        el('div', {}, text('span', 'Process', 'muted small'), pill('Up', 'ok')),
+        el('div', {}, text('span', 'Database', 'muted small'), pill(health.checks.database === 'ok' ? 'Reachable' : 'Failing', health.checks.database === 'ok' ? 'ok' : 'bad')),
+        el('div', {}, text('span', 'Background jobs', 'muted small'), pill(...(jobs[health.checks.backgroundJobs] ?? [health.checks.backgroundJobs, ''])),
+          health.lastJobRunAt ? text('span', `Last run ${ago(health.lastJobRunAt)}`, 'muted small') : null)) : null),
+    el('div', { className: 'grid grid-2' }, ...groups.map((group) => el('section', { className: 'card' },
+      cardHead(group),
+      el('ul', { className: 'list' }, ...platforms.filter((item) => item.group === group)
+        .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).map((item) => statusRow(item, used)))))));
+}
+
+const OPS_KINDS = {
+  request_failed: ['Failed request', 'error'], exception: ['Exception', 'error'], provider_error: ['Provider error', 'warn'],
+  slow_request: ['Slow request', 'warn'], warning: ['Warning', 'warn'],
+};
+
+async function renderOps(query = '') {
+  currentProject = null;
+  const kind = new URLSearchParams(query).get('kind') ?? '';
+  const onPage = navLive();
+  const data = await api(`/ops/logs${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`);
+  if (!onPage()) return;
+  let { entries } = data;
+  let next = entries.length === 100 ? entries[entries.length - 1].id : null;
+  const list = el('div', { className: 'log-list', role: 'log' });
+  const more = el('button', { className: 'ghost small' }, 'Load older');
+  // Buttons are display:inline-flex, which beats the hidden attribute, so the row around it is hidden instead.
+  const moreRow = el('div', { style: 'padding:12px 20px' }, more);
+  const draw = () => {
+    moreRow.hidden = !next;
+    list.replaceChildren(...(entries.length ? entries.map((entry) => {
+      const [label, level] = OPS_KINDS[entry.kind] ?? [entry.kind, 'info'];
+      const when = new Date(entry.at);
+      return el('details', { className: `log-row ops-row ${level}` },
+        el('summary', {},
+          text('time', `${when.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`, 'log-time'),
+          el('span', { className: `log-level ${level}` }, label),
+          text('code', entry.route ?? '', 'log-source'),
+          text('span', entry.message, 'log-message')),
+        el('pre', { className: 'log-data' }, JSON.stringify({ route: entry.route, ...entry.detail }, null, 2)));
+    }) : [el('p', { className: 'muted small', style: 'padding:16px' }, kind ? 'Nothing of this kind.' : 'Nothing logged. Failed and slow requests, exceptions and provider errors appear here.')]));
+  };
+  more.onclick = action(more, async () => {
+    const page = await api(`/ops/logs?before=${next}${kind ? `&kind=${encodeURIComponent(kind)}` : ''}`);
+    entries = [...entries, ...page.entries];
+    next = page.entries.length === 100 ? page.entries[page.entries.length - 1].id : null;
+    draw();
+  });
+  draw();
+  const filter = el('select', { ariaLabel: 'Kind', onchange: (event) => { location.hash = event.target.value ? `#/ops?kind=${event.target.value}` : '#/ops'; } },
+    el('option', { value: '', textContent: 'Everything' }), ...Object.entries(OPS_KINDS).map(([key, [label]]) => el('option', { value: key, textContent: label, selected: key === kind })));
+  const refresh = el('button', { className: 'ghost small' }, icon('refresh', 14), 'Refresh');
+  refresh.onclick = action(refresh, () => renderOps(query));
+  const count = (key) => data.counts24h[key] ?? 0;
+  setPage('ops',
+    pageHead({
+      title: 'Operator log',
+      subtitle: text('p', `Problems in Cloudhop itself, for the people who run it. Secrets, tokens and env values are removed before anything is stored. Keeps the newest ${data.limits.rows.toLocaleString()} entries, up to ${data.limits.days} days.`, 'muted'),
+      actions: [refresh],
+    }),
+    el('div', { className: 'grid grid-4' },
+      kpi('alert', 'Failed requests, 24 h', String(count('request_failed') + count('exception')), text('div', `${count('exception')} exception${count('exception') === 1 ? '' : 's'}`, 'kpi-foot'), !count('request_failed') && !count('exception')),
+      kpi('cloud', 'Provider errors, 24 h', String(count('provider_error')), text('div', '5xx and rate limits from platforms', 'kpi-foot'), !count('provider_error')),
+      kpi('clock', 'Slow requests, 24 h', String(count('slow_request')), text('div', `Over ${data.limits.slowMs / 1000} s`, 'kpi-foot'), !count('slow_request')),
+      kpi('refresh', 'Background jobs', { ok: 'Running', starting: 'Starting', off: 'Off', late: 'Late', stopped: 'Stopped' }[data.health.backgroundJobs] ?? data.health.backgroundJobs,
+        text('div', data.health.lastJobRunAt ? `Last run ${ago(data.health.lastJobRunAt)}` : 'No run yet', 'kpi-foot'))),
+    el('section', { className: 'card flush' },
+      el('div', { className: 'log-tools' }, el('label', {}, 'Kind', filter)),
+      list,
+      moreRow));
+}
+
 /* Analyze */
 
 function addCreditRow(container) {
@@ -2374,12 +2502,14 @@ async function route() {
   // Slow pages show a placeholder after a moment; fast ones never flash it. Only the newest navigation may draw it,
   // so leaving a slow page never covers the next one.
   const current = navTicket();
-  const section = { accounts: 'accounts', profile: 'profile', projects: 'projects', p: 'projects' }[parts[0]] ?? 'home';
+  const section = { accounts: 'accounts', profile: 'profile', projects: 'projects', p: 'projects', status: 'status', ops: 'ops' }[parts[0]] ?? 'home';
   const skeletonTimer = parts[0] === 'analyze' || parts[0] === 'logs' ? null : setTimeout(() => { if (current()) setPage(section, skeleton(parts[0] || 'home')); }, 180);
   try {
     if (parts[0] === 'analyze') renderAnalyze();
     else if (parts[0] === 'accounts') await renderAccounts(query);
     else if (parts[0] === 'logs') renderAllLogs();
+    else if (parts[0] === 'status') await renderStatus();
+    else if (parts[0] === 'ops') await renderOps(query);
     else if (parts[0] === 'profile') await renderProfile();
     else if (parts[0] === 'projects') await renderProjects(query === 'new');
     else if (parts[0] === 'p' && parts[1]) {

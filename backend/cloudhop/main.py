@@ -22,10 +22,10 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
-from . import agent, db, mcp_client, mcp_server, net
+from . import agent, db, mcp_client, mcp_server, net, oplog, status
 from .analyze import analyze_files
 from .auth import (INSTALL_COOKIE, SESSION_COOKIE, STATE_COOKIE, _origin as auth_origin, admin_login, allowed_login, check_origin, check_state, clear_cookie, cookie,
-                   create_session, current_session, end_session, exchange_code, github_as_user, github_authorize, login_methods, read_cookie,
+                   create_session, current_session, end_session, exchange_code, github_as_user, github_authorize, is_operator, login_methods, read_cookie,
                    redirect, upsert_github_user, with_cookies)
 from .errors import RepoError
 from .generate import (CLOUD_KINDS, bootstrap_for, cloud_access, cloud_account, cloud_config, deploy_issues, install_files, projects_using_cloud, trust_for,
@@ -41,6 +41,7 @@ from .store import decrypt_with_env, encrypt, key_bytes, next_state, public_acco
 from .timeutil import js_round, now_ms, parse_date_ms
 
 log = logging.getLogger('cloudhop')
+oplog.install(log)
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DAY = 24 * 3600 * 1000
 HOUR = 3600 * 1000
@@ -309,6 +310,12 @@ async def scheduled(when_ms=None):
     db.run('DELETE FROM checks WHERE at < ?', now_ms() - 7 * DAY)
     db.run('DELETE FROM reports WHERE at < ?', now_ms() - REPORT_DAYS * DAY)
     db.run('DELETE FROM sessions WHERE expires_at < ?', now_ms())
+    oplog.prune(now_ms())
+
+
+# For the health check: when this process started and when the background job last finished without an error.
+JOBS = {'started': now_ms(), 'lastRun': None, 'task': None}
+JOB_LATE_MS = 11 * 60 * 1000  # Two missed 5-minute runs, plus a minute's grace.
 
 
 async def scheduler():
@@ -316,8 +323,19 @@ async def scheduler():
         await asyncio.sleep(300 - (now_ms() / 1000) % 300)  # On the next 5-minute mark, like a cron.
         try:
             await scheduled()
+            JOBS['lastRun'] = now_ms()
         except Exception:
             log.exception('scheduled job failed')
+
+
+def jobs_state():
+    if env.get('CLOUDHOP_SCHEDULER') == 'off':
+        return 'off'
+    if JOBS['task'] is None or JOBS['task'].done():
+        return 'stopped'
+    if now_ms() - (JOBS['lastRun'] or JOBS['started']) > JOB_LATE_MS:
+        return 'late'
+    return 'ok' if JOBS['lastRun'] else 'starting'
 
 
 def interrupted_moves():
@@ -339,7 +357,9 @@ async def lifespan(_app):
     if int(os.environ.get('WEB_CONCURRENCY') or 1) > 1:
         log.warning("Cloudhop runs as one process: with WEB_CONCURRENCY > 1, workers mark each other's moves failed and keep separate limits.")
     interrupted_moves()
+    oplog.prune(now_ms())  # Expired operator log entries go at startup too, not only in the optional background job.
     task = None if env.get('CLOUDHOP_SCHEDULER') == 'off' else asyncio.create_task(scheduler())
+    JOBS.update(started=now_ms(), task=task)
     yield
     if task:
         task.cancel()
@@ -392,6 +412,42 @@ async def settings_check(request, call_next):
     return await call_next(request)
 
 
+@app.middleware('http')
+async def watch_requests(request, call_next):
+    """Failed (5xx) and slow API requests go to the operator log. The path is kept, never the query string."""
+    if not request.url.path.startswith('/api/'):
+        return await call_next(request)
+    route = f'{request.method} {request.url.path}'
+    oplog.current_route.set(route)
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception:
+        oplog.record('request_failed', 'Unhandled error', route=route, status=500, ms=round((time.monotonic() - started) * 1000))
+        raise
+    ms = round((time.monotonic() - started) * 1000)
+    if response.status_code >= 500:
+        oplog.record('request_failed', f'Answered {response.status_code}', route=route, status=response.status_code, ms=ms)
+    elif ms > oplog.SLOW_MS:
+        oplog.record('slow_request', f'Took {ms} ms', route=route, status=response.status_code, ms=ms)
+    return response
+
+
+@app.get('/api/health')
+def health():
+    """For load balancers and uptime monitors: 200 when the process, its database and its background job work, else 503.
+    Public, so it says nothing beyond those three answers."""
+    try:
+        database = 'ok' if db.one('SELECT 1 AS ok')['ok'] == 1 else 'failing'
+    except Exception:
+        log.exception('health check: database')
+        database = 'failing'
+    jobs = jobs_state()
+    ok = database == 'ok' and jobs in ('ok', 'starting', 'off')
+    return JSONResponse({'ok': ok, 'checks': {'process': 'ok', 'database': database, 'backgroundJobs': jobs}, 'lastJobRunAt': JOBS['lastRun']},
+                        status_code=200 if ok else 503)
+
+
 def signed_in(request: Request):
     """Everything behind this needs a session, only ever touches that user's rows, and refuses cross-site writes."""
     session = current_session(request)
@@ -402,6 +458,17 @@ def signed_in(request: Request):
 
 
 Session = Depends(signed_in)
+
+
+def operator(request: Request):
+    """Cloudhop operators only: the local admin, or a GitHub login in OPERATOR_GITHUB_USERS."""
+    session = signed_in(request)
+    if not is_operator(env, session['user']):
+        raise RepoError(403, 'Operators only')
+    return session
+
+
+Operator = Depends(operator)
 
 
 # Public routes.
@@ -540,7 +607,7 @@ async def auth_login(request: Request):
 
 @app.get('/api/auth/me')
 def auth_me(session=Session):
-    return {'user': public_user(session['user']), 'methods': login_methods(env)}
+    return {'user': {**public_user(session['user']), 'operator': is_operator(env, session['user'])}, 'methods': login_methods(env)}
 
 
 @app.post('/api/auth/logout')
@@ -2015,6 +2082,37 @@ async def mcp_endpoint(request: Request):
 def mcp_no_stream():
     # No server-sent event stream and no sessions to end (see mcp_server).
     return Response(status_code=405, headers={'Allow': 'POST'})
+
+
+# Platform status and the operator log.
+
+def used_platforms(user_id):
+    """Status keys of the platforms this user's projects and accounts depend on."""
+    names = set()
+    for row in db.all('SELECT provider, active, previous, clouds, hosting FROM projects WHERE user_id = ?', user_id):
+        names |= {row['provider'], row['active'], row['previous'], *json.loads(row['clouds'] or '{}'), json.loads(row['hosting'] or '{}').get('platform')}
+    names |= {row['kind'] for row in db.all('SELECT kind FROM accounts WHERE user_id = ?', user_id)}
+    return sorted({status.status_key(name) for name in names if name} - {None})
+
+
+@app.get('/api/status/platforms')
+async def platform_status(session=Session):
+    checked_at, platforms = await status.platform_statuses()
+    return {'checkedAt': checked_at, 'platforms': platforms, 'used': used_platforms(session['user']['id'])}
+
+
+@app.get('/api/ops/logs')
+def ops_logs(request: Request, _session=Operator):
+    kind = request.query_params.get('kind') or None
+    if kind and kind not in oplog.KINDS:
+        raise RepoError(400, 'Unknown kind')
+    before = request.query_params.get('before') or ''
+    limit = request.query_params.get('limit') or '100'
+    if not before.isdigit() and before or not limit.isdigit():
+        raise RepoError(400, 'Bad cursor')
+    entries = oplog.entries(kind, int(before) if before else None, max(1, min(int(limit), 200)))
+    return {'entries': entries, 'counts24h': oplog.counts(now_ms() - DAY), 'health': {'backgroundJobs': jobs_state(), 'lastJobRunAt': JOBS['lastRun']},
+            'limits': {'rows': oplog.MAX_ROWS, 'days': oplog.RETENTION_DAYS, 'slowMs': oplog.SLOW_MS}}
 
 
 @app.api_route('/api/{rest:path}', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])

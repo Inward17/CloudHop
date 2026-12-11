@@ -25,6 +25,11 @@ In each repo, open Settings, then Environments, then `cloudhop`, and add require
 
 To rotate `ENCRYPTION_KEY`, move the current value to `ENCRYPTION_KEY_PREVIOUS` and set a new `ENCRYPTION_KEY`. Saved tokens stay readable through the previous key; save them again (or reconnect) to encrypt them with the new one, then remove `ENCRYPTION_KEY_PREVIOUS`.
 
+## Platform status and the operator log
+
+- **Status pages come from a fixed list.** `backend/cloudhop/status.py` names every status address; requests never take one from the user, and the answers go through the same public-address check as other outside calls (`net.public_get`). They are cached for 5 minutes, so opening the page does not fan out requests. Plain rules turn each answer into up, maintenance, degraded, down or unknown; no model is involved, and an error or an unexpected answer is shown as unknown.
+- **The operator log is redacted before it is stored.** `backend/cloudhop/oplog.py` removes bearer and basic credentials, values next to names such as token, secret, password or key, `NAME=value` env assignments, passwords in URLs, known token shapes (GitHub, GitLab, Slack, OpenAI and Anthropic style keys, AWS access key ids, Google API keys, JWTs, PEM blocks), long random strings, and the values of the server's own secret settings. Request query strings are never kept, and exceptions keep file, line and function names, not frame variables. Only operators (`OPERATOR_GITHUB_USERS`, or the local admin) can read it, and it is capped at 5,000 entries. Entries older than 14 days are deleted on the next write, read, restart or background job run.
+
 ## See what Cloudhop can reach
 
 On the Accounts page, each account has an Access button. It asks the provider directly:

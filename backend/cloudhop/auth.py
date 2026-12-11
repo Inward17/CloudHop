@@ -179,6 +179,16 @@ def allowed_login(env, login):
     return login.lower() in [name.strip().lower() for name in allowed.split(',')]
 
 
+def is_operator(env, user):
+    """People who run this Cloudhop server and may read its operator log: the local admin (local testing only), or a
+    GitHub sign-in listed in OPERATOR_GITHUB_USERS by numeric user id (safer: a renamed login can be claimed by someone
+    else) or by login."""
+    if user['id'] == LOCAL_ADMIN:
+        return admin_enabled(env)
+    operators = [name.strip().lower() for name in str(env.get('OPERATOR_GITHUB_USERS') or '').split(',') if name.strip()]
+    return user.get('github_id') is not None and (user['login'].lower() in operators or str(user['github_id']) in operators)
+
+
 def upsert_github_user(profile):
     """First sign-in creates the user; later ones refresh the profile from GitHub."""
     now = now_ms()

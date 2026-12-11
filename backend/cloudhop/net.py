@@ -6,7 +6,21 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-client = httpx.AsyncClient(timeout=30, headers={'User-Agent': 'cloudhop'})
+from . import oplog
+
+
+async def _note_provider_error(response):
+    """Platform errors and rate limits go to the operator log: host and path only, never the query or the body."""
+    if response.status_code >= 500 or response.status_code == 429:
+        url = response.request.url
+        oplog.record('provider_error', f'{response.request.method} {url.host}{url.path} answered {response.status_code}', host=url.host, status=response.status_code)
+
+
+def _client(transport=None):
+    return httpx.AsyncClient(timeout=30, headers={'User-Agent': 'cloudhop'}, transport=transport, event_hooks={'response': [_note_provider_error]})
+
+
+client = _client()
 # Fake transports in tests answer made-up hosts that do not resolve, so the address check is off there.
 check_addresses = True
 
@@ -14,7 +28,7 @@ check_addresses = True
 def use(transport):
     """Tests: route all outside calls through `transport` (an httpx.MockTransport)."""
     global client, check_addresses
-    client = httpx.AsyncClient(timeout=30, headers={'User-Agent': 'cloudhop'}, transport=transport)
+    client = _client(transport)
     check_addresses = False
 
 
