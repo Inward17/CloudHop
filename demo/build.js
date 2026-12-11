@@ -48,8 +48,12 @@ for (const file of readdirSync(publicDir)) {
 writeFileSync(join(site, 'demo.js'), bundle);
 const index = readFileSync(new URL('index.html', publicDir), 'utf8');
 if (!index.includes('<script src="charts.js"></script>')) throw new Error('index.html changed: update the demo script injection');
+// Search engines index only the landing page at the site root. The demo pages are copies of it or of the dashboard,
+// so they stay out of results but their links are still followed.
+const SITE = 'https://inward17.github.io/CloudHop/';
+const noindex = '<meta name="robots" content="noindex, follow">';
 writeFileSync(join(site, 'index.html'), index
-  .replace('<title>Cloudhop</title>', '<title>Cloudhop demo</title>')
+  .replace('<title>Cloudhop</title>', `<title>Cloudhop demo</title>\n<meta name="description" content="Try the Cloudhop dashboard in your browser with sample data. No sign-in needed.">\n${noindex}`)
   .replace('<script src="charts.js"></script>', '<script src="demo.js"></script>\n<script src="charts.js"></script>'));
 // The landing page, twice: at the site root (what visitors see first), and inside demo/ (where signing out of the demo
 // goes). Its "Get started" and "Try the demo" links open the demo instead of the real sign-in.
@@ -61,12 +65,49 @@ function rewrite(text, pairs) {
   }, text);
 }
 const toDemo = (demo) => [['href="/#/signin"', `href="${demo}"`], ['href="https://inward17.github.io/CloudHop/"', `href="${demo}"`]];
-writeFileSync(join(site, 'home.html'), rewrite(landing, toDemo('./')));
+writeFileSync(join(site, 'home.html'), rewrite(landing, [...toDemo('./'), ['</head>', `${noindex}\n</head>`]]));
+// Sharing and search tags go on the root copy only: home.html is also every self-hosted install's landing page,
+// which must not claim this site's address.
+const title = landing.match(/<title>([^<]+)<\/title>/)?.[1];
+const description = landing.match(/<meta name="description" content="([^"]+)">/)?.[1];
+if (!title || !description) throw new Error('home.html changed: title or description not found, update demo/build.js');
+const image = `${SITE}og.png`;
+const app = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'Cloudhop',
+  url: SITE,
+  description,
+  image,
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: 'Linux (Docker)',
+  license: 'https://opensource.org/licenses/MIT',
+  sameAs: ['https://github.com/Inward17/CloudHop'],
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  author: { '@type': 'Person', name: 'Sarthak Kotkar', url: 'https://sarthakkotkar.pages.dev/' },
+};
+const seo = [
+  `<link rel="canonical" href="${SITE}">`,
+  '<meta property="og:type" content="website">',
+  '<meta property="og:site_name" content="Cloudhop">',
+  `<meta property="og:url" content="${SITE}">`,
+  `<meta property="og:title" content="${title}">`,
+  `<meta property="og:description" content="${description}">`,
+  `<meta property="og:image" content="${image}">`,
+  '<meta property="og:image:width" content="1200">',
+  '<meta property="og:image:height" content="630">',
+  '<meta property="og:image:alt" content="Cloudhop: deploy and move your app between clouds, with your approval">',
+  '<meta name="twitter:card" content="summary_large_image">',
+  `<script type="application/ld+json">${JSON.stringify(app).replaceAll('<', '\\u003c')}</script>`,
+].join('\n');
 // At the root its files live in demo/, so their paths gain that folder.
 writeFileSync(join(out, 'index.html'), rewrite(landing, [
   ...toDemo('demo/'),
   ['href="logo.svg"', 'href="demo/logo.svg"'], ['src="logo.svg"', 'src="demo/logo.svg"'], ['href="space-grotesk.woff2"', 'href="demo/space-grotesk.woff2"'],
   ['href="home.css"', 'href="demo/home.css"'], ['src="home.js"', 'src="demo/home.js"'],
+  ['</head>', `${seo}\n</head>`],
 ]));
+copyFileSync(new URL('og.png', import.meta.url), join(out, 'og.png'));
+writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n<url><loc>${SITE}</loc></url>\n</urlset>\n`);
 writeFileSync(join(out, '.nojekyll'), '');
 console.log(`Demo built in ${site}`);
