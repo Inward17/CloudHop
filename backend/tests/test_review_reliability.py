@@ -146,3 +146,15 @@ def test_analyze_reads_a_repo_once_per_ten_minutes_and_explains_the_anonymous_li
     fake_hosts({'GET api.github.com': httpx.Response(403, json={'message': 'API rate limit exceeded'})})
     with pytest.raises(RepoError, match='GITHUB_TOKEN'):
         asyncio.run(github.fetch_manifests({'owner': 'acme', 'repo': 'other'}))
+
+
+def test_a_refresh_is_not_counted_as_done_when_its_report_was_not_saved():
+    db.run("INSERT INTO users (id, login, created_at, last_login_at) VALUES ('u1', 'octo', 1, 1)")
+    add_project('u1')
+    db.run("UPDATE projects SET report_hash = ?", main.sha256('report-token'))
+    db.run("INSERT INTO runs (id, project_id, action, cloud, source, requested_by, at, status) VALUES ('daily', 'p1', 'report', 'aws', '', 'cloudhop', 1, 'requested')")
+    db.run("CREATE TRIGGER no_reports BEFORE INSERT ON reports BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    client = TestClient(main.app, base_url='http://localhost:5173', raise_server_exceptions=False)
+    sent = client.post('/api/report', json={'event': 'report', 'cloud': 'aws', 'requestId': 'daily'}, headers={'Authorization': 'Bearer report-token'})
+    assert sent.status_code == 500
+    assert db.one("SELECT status FROM runs WHERE id = 'daily'")['status'] == 'requested', 'retried later, not skipped'

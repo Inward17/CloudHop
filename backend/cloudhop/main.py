@@ -424,10 +424,13 @@ async def receive_report(request: Request):
         # reports per run, so this cap is far above real use. State reports are limited by approved runs instead.
         if db.one('SELECT COUNT(*) AS n FROM reports WHERE project_id = ? AND at > ?', row['id'], now_ms() - HOUR)['n'] >= REPORTS_PER_HOUR:
             raise RepoError(429, 'Too many reports for this project in the last hour')
+        writes = [('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw))]
         if body['event'] == 'report' and isinstance(body.get('requestId'), str) and body['requestId']:
-            # The daily refresh this answers is done; see daily_report.
-            db.run("UPDATE runs SET status = 'reported' WHERE id = ? AND project_id = ? AND action = 'report' AND status IN ('requested', 'failed')", body['requestId'], row['id'])
-        db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), body['event'], raw)
+            # The daily refresh this answers is done (see daily_report). One transaction with the report itself, so a
+            # refresh is never counted as done without its data saved.
+            writes.append(("UPDATE runs SET status = 'reported' WHERE id = ? AND project_id = ? AND action = 'report' AND status IN ('requested', 'failed')",
+                           (body['requestId'], row['id'])))
+        db.batch(writes)
         return {'ok': True}
     # Moving the active-cloud pointer needs the approved run this report belongs to: the newest one for the project,
     # for the same action and cloud, not already used. Delayed, duplicate or unrelated reports are kept but change nothing.
