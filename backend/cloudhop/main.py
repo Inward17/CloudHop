@@ -418,10 +418,13 @@ async def receive_report(request: Request):
     if len(raw) > 20_000:
         raise RepoError(413, 'Report too large')
     if body['event'] not in STATE_EVENTS:
+        writes = [('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw))]
         if body['event'] == 'report' and isinstance(body.get('requestId'), str) and body['requestId']:
-            # The daily refresh this answers is done; see daily_report.
-            db.run("UPDATE runs SET status = 'reported' WHERE id = ? AND project_id = ? AND action = 'report' AND status IN ('requested', 'failed')", body['requestId'], row['id'])
-        db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), body['event'], raw)
+            # The daily refresh this answers is done (see daily_report). One transaction with the report itself, so a
+            # refresh is never counted as done without its data saved.
+            writes.append(("UPDATE runs SET status = 'reported' WHERE id = ? AND project_id = ? AND action = 'report' AND status IN ('requested', 'failed')",
+                           (body['requestId'], row['id'])))
+        db.batch(writes)
         return {'ok': True}
     # Moving the active-cloud pointer needs the approved run this report belongs to: the newest one for the project,
     # for the same action and cloud, not already used. Delayed, duplicate or unrelated reports are kept but change nothing.
