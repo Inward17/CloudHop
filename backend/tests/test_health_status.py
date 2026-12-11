@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 
 import httpx
 import pytest
@@ -150,7 +151,7 @@ def test_redaction_removes_secrets_tokens_and_env_values(monkeypatch):
         'jwt ' + '.'.join(['eyJ' + 'x' * 16, 'eyJ' + 'y' * 16, 'z' * 16]): 'eyJ' + 'x' * 16,
         '-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----': 'MIIEvQ',
         'value was live-value-that-must-not-leak': 'live-value-that-must-not-leak',
-        'the server key test-encryption-key-0123456789abcdef leaked': 'test-encryption-key',
+        f"the server key {os.environ['ENCRYPTION_KEY']} leaked": os.environ['ENCRYPTION_KEY'],
         'session id Zx81kQ2m9PwL4nR7tY3vB6cH0jF5sD2aG8eK1uI': 'Zx81kQ2m9PwL4nR7tY3vB6cH0jF5sD2aG8eK1uI',
     }
     for text, secret in samples.items():
