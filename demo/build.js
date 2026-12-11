@@ -4,6 +4,7 @@
 // Usage: node demo/build.js <out-dir>   (the site is published under <out-dir>/demo/)
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PAGES, SITE, renderPage } from './pages.js';
 
 const out = process.argv[2] ?? '_site';
 const site = join(out, 'demo');
@@ -50,7 +51,6 @@ const index = readFileSync(new URL('index.html', publicDir), 'utf8');
 if (!index.includes('<script src="charts.js"></script>')) throw new Error('index.html changed: update the demo script injection');
 // Search engines index only the landing page at the site root. The demo pages are copies of it or of the dashboard,
 // so they stay out of results but their links are still followed.
-const SITE = 'https://inward17.github.io/CloudHop/';
 const noindex = '<meta name="robots" content="noindex, follow">';
 writeFileSync(join(site, 'index.html'), index
   .replace('<title>Cloudhop</title>', `<title>Cloudhop demo</title>\n<meta name="description" content="Try the Cloudhop dashboard in your browser with sample data. No sign-in needed.">\n${noindex}`)
@@ -108,6 +108,13 @@ writeFileSync(join(out, 'index.html'), rewrite(landing, [
   ['</head>', `${seo}\n</head>`],
 ]));
 copyFileSync(new URL('og.png', import.meta.url), join(out, 'og.png'));
-writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n<url><loc>${SITE}</loc></url>\n</urlset>\n`);
+// Guide pages: plain HTML at their own paths, since search engines ignore the demo's # routes.
+copyFileSync(new URL('pages.css', import.meta.url), join(out, 'pages.css'));
+for (const page of PAGES) {
+  mkdirSync(join(out, page.slug), { recursive: true });
+  writeFileSync(join(out, page.slug, 'index.html'), renderPage(page));
+}
+const urls = [SITE, ...PAGES.map((page) => `${SITE}${page.slug}/`)];
+writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.map((url) => `<url><loc>${url}</loc></url>`).join('\n')}\n</urlset>\n`);
 writeFileSync(join(out, '.nojekyll'), '');
 console.log(`Demo built in ${site}`);
