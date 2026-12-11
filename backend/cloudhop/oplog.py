@@ -77,8 +77,8 @@ def prune(now):
 
 
 def entries(kind=None, before=None, limit=100):
-    # Never shows entries past RETENTION_DAYS, even before anything has deleted them.
-    sql, args = 'SELECT * FROM ops_log WHERE at >= ?', [cutoff(now_ms())]
+    prune(now_ms())  # Reading deletes expired entries too, so they go even when nothing new is written.
+    sql, args = 'SELECT * FROM ops_log WHERE 1 = 1', []
     if kind:
         sql, args = sql + ' AND kind = ?', [*args, kind]
     if before:

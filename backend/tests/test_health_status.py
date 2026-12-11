@@ -250,7 +250,7 @@ def test_old_entries_expire_without_the_background_job(monkeypatch):
     # CLOUDHOP_SCHEDULER=off (as in these tests): prune() never runs, yet nothing older than RETENTION_DAYS is kept or shown.
     oplog.record('warning', 'old')
     db.run('UPDATE ops_log SET at = ?', main.now_ms() - (oplog.RETENTION_DAYS + 1) * main.DAY)
-    assert [entry['message'] for entry in oplog.entries()] == [], 'hidden even before a write deletes it'
+    assert oplog.entries() == [] and db.all('SELECT * FROM ops_log') == [], 'reading deletes it too'
     oplog.record('warning', 'new')
     assert [row['message'] for row in db.all('SELECT message FROM ops_log')] == ['new']
 

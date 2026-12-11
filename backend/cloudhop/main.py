@@ -306,6 +306,7 @@ def interrupted_moves():
 async def lifespan(_app):
     db.conn()
     interrupted_moves()
+    oplog.prune(now_ms())  # Expired operator log entries go at startup too, not only in the optional background job.
     task = None if env.get('CLOUDHOP_SCHEDULER') == 'off' else asyncio.create_task(scheduler())
     JOBS.update(started=now_ms(), task=task)
     yield
