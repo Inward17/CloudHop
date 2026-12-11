@@ -79,13 +79,20 @@ async def _call(method, url, token, body=None, ok_missing=False, form=None, head
         # Network trouble (timeouts, refused or dropped connections). The message names the host only, never the token.
         raise PlatformUnavailable(urlsplit(url).hostname) from error
     if response.is_success:
-        return response.json() if response.content else {}
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except ValueError:
+            raise PlatformError(502, '', f'{urlsplit(url).hostname} sent an answer that is not JSON') from None
     if ok_missing and response.status_code == 404:
         return None
     try:
         detail = response.json()
     except ValueError:
         detail = {}
+    if not isinstance(detail, dict):
+        detail = {}  # Some platforms answer errors with a list or a plain string.
     error = detail.get('error') if isinstance(detail.get('error'), dict) else {}
     errors = detail.get('errors') if isinstance(detail.get('errors'), list) else []
     message = error.get('message') or (errors[0].get('message') if errors and isinstance(errors[0], dict) else None) or detail.get('message')
@@ -1556,8 +1563,19 @@ def move_plan(repo, source, target_platform, stored_secret_names, detected=None,
 
 
 async def wait_for_deploy(adapter, token, site, deployment_id, attempts=None, delay=5):
+    failures = 0
     for _ in range(attempts or getattr(adapter, 'deploy_attempts', 60)):
-        state, message = await adapter.deployment_state(token, site, deployment_id)
+        try:
+            state, message = await adapter.deployment_state(token, site, deployment_id)
+            failures = 0
+        except (PlatformUnavailable, PlatformError) as error:
+            # A blip while polling is not a failed build: raising here would make "Continue" build it a second time.
+            transient = isinstance(error, PlatformUnavailable) or error.http_status >= 500 or error.http_status == 429
+            failures += 1
+            if not transient or failures >= 3:
+                raise
+            await asyncio.sleep(delay)
+            continue
         if state in ('READY', 'ERROR', 'CANCELED'):
             return state, message
         await asyncio.sleep(delay)

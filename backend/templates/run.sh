@@ -378,7 +378,8 @@ check_health() {
   local url="$1" code
   for _ in $(seq 1 30); do
     code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$url" || echo 000)"
-    if [ "$code" != 000 ] && [ "$code" -lt 500 ]; then return 0; fi
+    # Same rule as Cloudhop's uptime check: only 2xx and 3xx count, so a 404 or 401 page is not a healthy app.
+    if [ "$code" -ge 200 ] && [ "$code" -lt 400 ]; then return 0; fi
     sleep 10
   done
   echo "$url did not respond with a healthy status" >&2
@@ -461,11 +462,19 @@ do_switch() {
 do_rollback() {
   cloud_init "$CLOUD"
   cloud_init "$SOURCE"
+  # Same safety net as a switch: if the old cloud does not come back, the app is restarted where it was running.
+  restore_current() {
+    echo "::error::Rollback failed. Restarting app on $SOURCE."
+    stop_app "$CLOUD" || true
+    start_app "$SOURCE" || echo "::error::Could not restart $SOURCE. Check it now."
+  }
+  trap restore_current ERR
   stop_app "$SOURCE"
   start_app "$CLOUD"
   local url
   url="$(site_url "$CLOUD")"
   check_health "$url"
+  trap - ERR
   report rolled_back "$CLOUD" "$(jq -n --arg url "$url" --arg from "$SOURCE" '{url: $url, from: $from}')"
 }
 

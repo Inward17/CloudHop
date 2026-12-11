@@ -642,3 +642,20 @@ def test_build_settings_written_into_workflows_cannot_carry_extra_yaml():
     fine = {'platform': 'vercel', 'name': 'shop', 'url': 'https://shop.vercel.app', 'variables': [],
             'settings': {'rootDirectory': 'apps/web', 'outputDirectory': 'dist', 'buildCommand': 'npm run build -- --mode=prod'}}
     assert hosting.move_plan(REPO, fine, 'github_pages', set())['settings']['rootDirectory'] == 'apps/web'
+
+
+def test_a_move_still_reads_secrets_saved_before_the_key_was_rotated(client, fake_hosts, monkeypatch):
+    from cloudhop import main
+    hosts = fake_hosts(routes())
+    project, cloudflare, vercel = setup_project(client)
+    client.put(f'/api/projects/{project}/hosting/current', json={'accountId': cloudflare, 'siteId': 'shop'}, headers=ORIGIN)
+    client.put(f'/api/projects/{project}/secrets', json={'values': {'STRIPE_KEY': 'sk_test_value'}}, headers=ORIGIN)
+    old = main.env['ENCRYPTION_KEY']
+    monkeypatch.setitem(main.env, 'ENCRYPTION_KEY', 'fedcba9876543210' * 4)
+    monkeypatch.setitem(main.env, 'ENCRYPTION_KEY_PREVIOUS', old)
+
+    plan = client.post(f'/api/projects/{project}/moves', json={'to': 'vercel', 'accountId': vercel}, headers=ORIGIN).json()
+    assert client.post(f"/api/projects/{project}/moves/{plan['id']}/approve", json={'approved': True, 'secretsMode': 'cloudhop'}, headers=ORIGIN).status_code == 202
+    assert client.get(f'/api/projects/{project}/moves/latest').json()['move']['status'] == 'done'
+    created = hosts.json(lambda call: call['method'] == 'POST' and '/v11/projects' in call['url'])
+    assert {item['key']: item['value'] for item in created['environmentVariables']}['STRIPE_KEY'] == 'sk_test_value'

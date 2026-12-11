@@ -37,13 +37,15 @@ from .plans import rank_plans
 from .platforms import PLATFORMS
 from .portability import portability_report
 from .providers import ADAPTERS, PROVIDERS, credentials_for, parse_repo_for, provider_of, read_manifests
-from .store import decrypt, decrypt_with_env, encrypt, next_state, public_account, public_project, public_user, random_token, sha256, summarize_checks, uptime_summary
+from .store import decrypt_with_env, encrypt, key_bytes, next_state, public_account, public_project, public_user, random_token, sha256, summarize_checks, uptime_summary
 from .timeutil import js_round, now_ms, parse_date_ms
 
 log = logging.getLogger('cloudhop')
 oplog.install(log)
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DAY = 24 * 3600 * 1000
+HOUR = 3600 * 1000
+REPORTS_PER_HOUR = 300
 ACTIONS = {'verify', 'plan', 'deploy', 'switch', 'rollback', 'destroy', 'report'}
 # Reports that move the active-cloud pointer, and the approved action each must belong to.
 # Reports older than this are deleted by the background job.
@@ -90,6 +92,17 @@ def get_row(table, row_id, user_id):
     if not row:
         raise RepoError(404, 'Project not found' if table == 'projects' else 'Account not found')
     return row
+
+
+async def user_sees_installation(token, installation_id, pages=10):
+    """Whether this GitHub user can see the installation, reading every page of their installations."""
+    for page in range(1, pages + 1):
+        installations = (await github_as_user(token, f'/user/installations?per_page=100&page={page}'))['installations']
+        if any(str(item['id']) == str(installation_id) for item in installations):
+            return True
+        if len(installations) < 100:
+            return False
+    return False
 
 
 async def user_installation_repos(token, installation_id, pages=10):
@@ -154,7 +167,11 @@ async def check_still_allowed(account, repo, user_id, cred):
     # The login may have changed hands since this person last signed in; the answer must be about the same GitHub user.
     if (permission.get('user') or {}).get('id') != user['github_id'] or permission.get('permission') not in WRITE_PERMISSIONS:
         raise lost
-    _repo_access[key] = time.monotonic()
+    now = time.monotonic()
+    if len(_repo_access) > 10_000:  # Drop expired entries so the cache cannot grow without end.
+        for stale in [item for item, at in _repo_access.items() if now - at >= REPO_ACCESS_SECONDS]:
+            del _repo_access[stale]
+    _repo_access[key] = now
 
 
 async def project_access(row):
@@ -247,15 +264,44 @@ async def check_site(project):
     db.run('INSERT INTO checks (project_id, at, ok, status, ms) VALUES (?, ?, ?, ?, ?)', project['id'], now_ms(), ok, code, now_ms() - started if ok else None)
 
 
+DAILY_REPORT_HOUR = 6
+REPORT_WAIT_MS = 2 * 3600 * 1000  # How long a daily refresh may take before it is asked for again.
+
+
+async def daily_report(row, when):
+    """The daily data refresh, from DAILY_REPORT_HOUR (UTC) on: any later tick that day catches up if one was missed.
+    Like an action the user approves, it waits while another run is going and reserves its slot, so it never races one."""
+    day_start = int(when.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+    now = int(when.timestamp() * 1000)
+    # A request the pipeline never answered (a restart before dispatch, a run that died) is given up after a while,
+    # so a later tick that day asks again instead of counting it as done.
+    db.run("UPDATE runs SET status = 'failed' WHERE project_id = ? AND action = 'report' AND status = 'requested' AND at < ?", row['id'], now - REPORT_WAIT_MS)
+    if db.one("SELECT 1 FROM runs WHERE project_id = ? AND action = 'report' AND at >= ? AND status IN ('requested', 'reported')", row['id'], day_start):
+        return
+    adapter, cred, info = await project_access(row)
+    if any(run['status'] != 'completed' for run in await adapter.runs(cred, row['repo'])):
+        return  # The next tick tries again.
+    request_id = random_token()[:32]
+    started = now_ms()
+    if not db.run("""INSERT INTO runs (id, project_id, action, cloud, source, requested_by, at, status)
+                     SELECT ?, ?, 'report', ?, '', 'cloudhop', ?, 'requested' WHERE NOT EXISTS (SELECT 1 FROM runs WHERE project_id = ? AND at > ? AND status != 'failed')""",
+                  request_id, row['id'], row['active'], started, row['id'], started - RESERVE_MS):
+        return
+    try:
+        await adapter.trigger(cred, row['repo'], info, {'action': 'report', 'cloud': row['active'], 'source': '', 'request': request_id})
+    except Exception:
+        db.run("UPDATE runs SET status = 'failed' WHERE id = ?", request_id)
+        raise
+
+
 async def scheduled(when_ms=None):
     when = datetime.fromtimestamp((when_ms or now_ms()) / 1000, tz=timezone.utc)
 
     async def one(row):
         await check_site(row)
         # Once a day, ask the user's pipeline for cost and server data. Platform sites have no pipeline.
-        if row['active'] in CLOUDS and (row.get('kind') or 'cloud') == 'cloud' and when.hour == 6 and when.minute < 5:
-            adapter, cred, info = await project_access(row)
-            await adapter.trigger(cred, row['repo'], info, {'action': 'report', 'cloud': row['active'], 'source': ''})
+        if row['active'] in CLOUDS and (row.get('kind') or 'cloud') == 'cloud' and when.hour >= DAILY_REPORT_HOUR:
+            await daily_report(row, when)
 
     results = await asyncio.gather(*(one(row) for row in db.all('SELECT * FROM projects WHERE url IS NOT NULL')), return_exceptions=True)
     for result in results:
@@ -293,7 +339,10 @@ def jobs_state():
 
 
 def interrupted_moves():
-    """A restart stops a move mid-step. Mark it failed, so the user sees it and can continue."""
+    """A restart stops a move mid-step. Mark it failed, so the user sees it and can continue.
+
+    Assumes one server process (the Dockerfile's default): a second worker starting would mark the first one's running
+    moves failed. lifespan warns when WEB_CONCURRENCY asks for more."""
     for move in db.all("SELECT id, state FROM moves WHERE status = 'running'"):
         state = json.loads(move['state'])
         for step in (state.get('steps') or {}).values():
@@ -305,6 +354,8 @@ def interrupted_moves():
 @asynccontextmanager
 async def lifespan(_app):
     db.conn()
+    if int(os.environ.get('WEB_CONCURRENCY') or 1) > 1:
+        log.warning("Cloudhop runs as one process: with WEB_CONCURRENCY > 1, workers mark each other's moves failed and keep separate limits.")
     interrupted_moves()
     oplog.prune(now_ms())  # Expired operator log entries go at startup too, not only in the optional background job.
     task = None if env.get('CLOUDHOP_SCHEDULER') == 'off' else asyncio.create_task(scheduler())
@@ -347,8 +398,9 @@ async def settings_check(request, call_next):
     if request.url.path.startswith('/api/'):
         if not (env.get('ENCRYPTION_KEY') and env.get('PUBLIC_URL')):
             return JSONResponse({'error': 'Server is missing ENCRYPTION_KEY or PUBLIC_URL. See docs/setup.md.'}, status_code=500)
-        if len(env['ENCRYPTION_KEY']) < 32:
-            return JSONResponse({'error': 'ENCRYPTION_KEY is too short. Use 32 random bytes, for example: openssl rand -hex 32. See docs/setup.md.'}, status_code=500)
+        if key_bytes(env['ENCRYPTION_KEY']) < 32:
+            return JSONResponse({'error': 'ENCRYPTION_KEY must be 32 random bytes written as hex or base64, for example: openssl rand -hex 32. '
+                                          'To replace an older key, move it to ENCRYPTION_KEY_PREVIOUS. See docs/setup.md.'}, status_code=500)
         # Bodies are read whole, so their size is capped before reading. The pipeline's report is small.
         limit = MAX_REPORT_BODY if request.url.path == '/api/report' else MAX_BODY
         length = request.headers.get('content-length')
@@ -435,7 +487,17 @@ async def receive_report(request: Request):
     if len(raw) > 20_000:
         raise RepoError(413, 'Report too large')
     if body['event'] not in STATE_EVENTS:
-        db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), body['event'], raw)
+        # Each 20 KB row lives REPORT_DAYS: a leaked report token must not fill the database. A pipeline sends a few
+        # reports per run, so this cap is far above real use. State reports are limited by approved runs instead.
+        if db.one('SELECT COUNT(*) AS n FROM reports WHERE project_id = ? AND at > ?', row['id'], now_ms() - HOUR)['n'] >= REPORTS_PER_HOUR:
+            raise RepoError(429, 'Too many reports for this project in the last hour')
+        writes = [('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw))]
+        if body['event'] == 'report' and isinstance(body.get('requestId'), str) and body['requestId']:
+            # The daily refresh this answers is done (see daily_report). One transaction with the report itself, so a
+            # refresh is never counted as done without its data saved.
+            writes.append(("UPDATE runs SET status = 'reported' WHERE id = ? AND project_id = ? AND action = 'report' AND status IN ('requested', 'failed')",
+                           (body['requestId'], row['id'])))
+        db.batch(writes)
         return {'ok': True}
     # Moving the active-cloud pointer needs the approved run this report belongs to: the newest one for the project,
     # for the same action and cloud, not already used. Delayed, duplicate or unrelated reports are kept but change nothing.
@@ -513,8 +575,7 @@ async def auth_callback(request: Request):
         # The installation id in GitHub's redirect can be forged, so only accept installations this GitHub user can see.
         if not session:
             return redirect(f'{public_url}/#/', cleared)
-        installations = (await github_as_user(token, '/user/installations?per_page=100'))['installations']
-        if not any(str(item['id']) == pending_install for item in installations):
+        if not await user_sees_installation(token, pending_install):
             return redirect(f'{public_url}/#/accounts?install=denied', cleared)
         owner = await installation_owner(env, pending_install)
         # The installation's token reaches every repo it is installed on, which can be more than this person may
@@ -588,11 +649,14 @@ async def delete_profile(request: Request, session=Session):
         raise RepoError(400, 'Type your username to confirm')
     user_id = session['user']['id']
     mine = 'SELECT id FROM projects WHERE user_id = ?'
+    if db.one(f"SELECT 1 FROM moves WHERE project_id IN ({mine}) AND status IN ('running', 'waiting')", user_id):
+        raise RepoError(409, 'A move is not finished. Finish it on its Hosting tab first, so the new site is not left untracked.')
     db.batch([
         (f'DELETE FROM project_secrets WHERE project_id IN ({mine})', (user_id,)),
         (f'DELETE FROM moves WHERE project_id IN ({mine})', (user_id,)),
         (f'DELETE FROM checks WHERE project_id IN ({mine})', (user_id,)),
         (f'DELETE FROM reports WHERE project_id IN ({mine})', (user_id,)),
+        (f'DELETE FROM runs WHERE project_id IN ({mine})', (user_id,)),
         ('DELETE FROM projects WHERE user_id = ?', (user_id,)),
         ('DELETE FROM accounts WHERE user_id = ?', (user_id,)),
         ('DELETE FROM sessions WHERE user_id = ?', (user_id,)),
@@ -898,11 +962,14 @@ async def delete_project(project_id: str, request: Request, session=Session):
     body = await read_json(request)
     if body.get('confirm') != row['repo']:
         raise RepoError(400, 'Type the repo name to confirm')
+    if db.one("SELECT 1 FROM moves WHERE project_id = ? AND status IN ('running', 'waiting')", row['id']):
+        raise RepoError(409, 'A move for this project is not finished. Finish it on the Hosting tab first, so the new site is not left untracked.')
     db.batch([
         ('DELETE FROM project_secrets WHERE project_id = ?', (row['id'],)),
         ('DELETE FROM moves WHERE project_id = ?', (row['id'],)),
         ('DELETE FROM checks WHERE project_id = ?', (row['id'],)),
         ('DELETE FROM reports WHERE project_id = ?', (row['id'],)),
+        ('DELETE FROM runs WHERE project_id = ?', (row['id'],)),
         ('DELETE FROM projects WHERE id = ? AND user_id = ?', (row['id'], session['user']['id'])),
     ])
     return {'ok': True}
@@ -1239,10 +1306,20 @@ def platform_accounts(user_id):
     return [row for row in db.all('SELECT * FROM accounts WHERE user_id = ? ORDER BY created_at', user_id) if row['kind'] in SITE_ACCOUNT]
 
 
+def site_key(site):
+    """What identifies a site: the same id can exist in two Northflank projects or two Cloudflare accounts."""
+    return tuple(site.get(key) for key in ('platform', 'accountId', 'scope', 'id'))
+
+
 def set_hosting(row, update):
-    current = json.loads(row.get('hosting') or '{}')
-    current.update(update)
-    db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps(current), row['id'])
+    """Merges into the stored hosting, read again under the lock: callers hold `row` across slow platform calls (a move
+    for minutes), so merging into their copy would undo a pause or a move that finished meanwhile. `update` is a dict,
+    or a function of the stored hosting that returns one."""
+    with db.locked():
+        stored = db.one('SELECT hosting FROM projects WHERE id = ?', row['id'])
+        current = json.loads((stored or {}).get('hosting') or '{}')
+        current.update(update(current) if callable(update) else update)
+        db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps(current), row['id'])
     return current
 
 
@@ -1251,7 +1328,9 @@ def stored_secret_names(project_id):
 
 
 def report(project_id, event, data):
-    db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', project_id, now_ms(), event, json.dumps({'event': event, **data}))
+    # Only while the project exists: a move still running when the project (or profile) is deleted writes nothing back.
+    db.run('INSERT INTO reports (project_id, at, event, data) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)',
+           project_id, now_ms(), event, json.dumps({'event': event, **data}), project_id)
 
 
 @app.get('/api/projects/{project_id}/hosting/find')
@@ -1383,7 +1462,11 @@ async def make_move_plan(row, user_id, target, account_id):
         log.warning('could not read the repo for %s', row['repo'], exc_info=True)
     plan = {**hosting.move_plan(row['repo'], current, target, stored_secret_names(project_id), detected, default_branch), 'accountId': account['id']}
     move_id = str(uuid.uuid4())
-    db.run('INSERT INTO moves (id, project_id, created_at, status, plan, state) VALUES (?, ?, ?, ?, ?, ?)', move_id, row['id'], now_ms(), 'planned', json.dumps(plan), '{}')
+    db.batch([
+        # Only the newest plan can be approved: an older one, still shown nowhere, would start a second move.
+        ("UPDATE moves SET status = 'superseded' WHERE project_id = ? AND status = 'planned'", (row['id'],)),
+        ('INSERT INTO moves (id, project_id, created_at, status, plan, state) VALUES (?, ?, ?, ?, ?, ?)', (move_id, row['id'], now_ms(), 'planned', json.dumps(plan), '{}')),
+    ])
     return public_move(get_move(project_id, move_id))
 
 
@@ -1414,8 +1497,9 @@ async def approve_move(project_id: str, move_id: str, request: Request, backgrou
         raise RepoError(400, f"Cloudhop cannot add secrets on {hosting.PLATFORM_TARGETS[plan['to']]['name']}. Choose to add them yourself.")
     state = {'secretsMode': mode, 'steps': {step['id']: {'status': 'pending'} for step in plan['steps']}, 'by': session['user']['login']}
     # Only one approval can start it, even when two arrive at once.
-    if not db.run("UPDATE moves SET status = 'running', state = ? WHERE id = ? AND status = 'planned'", json.dumps(state), move_id):
-        raise RepoError(409, 'This move was already started')
+    if not db.run("""UPDATE moves SET status = 'running', state = ? WHERE id = ? AND status = 'planned'
+                     AND NOT EXISTS (SELECT 1 FROM moves WHERE project_id = ? AND status IN ('running', 'waiting'))""", json.dumps(state), move_id, row['id']):
+        raise RepoError(409, 'This move was already started, or another move for this project is not finished')
     report(row['id'], 'move_started', {'to': plan['to'], 'by': session['user']['login']})
     background.add_task(run_move, project_id, move_id)
     return {'started': True}
@@ -1426,7 +1510,8 @@ def continue_move(project_id: str, move_id: str, background: BackgroundTasks, se
     """After the user did their part (added secrets, installed the platform's GitHub app), pick up where it stopped."""
     get_row('projects', project_id, session['user']['id'])
     get_move(project_id, move_id)
-    if not db.run("UPDATE moves SET status = 'running' WHERE id = ? AND status IN ('waiting', 'failed')", move_id):
+    if not db.run("""UPDATE moves SET status = 'running' WHERE id = ? AND status IN ('waiting', 'failed')
+                     AND NOT EXISTS (SELECT 1 FROM moves WHERE project_id = ? AND id != ? AND status IN ('running', 'waiting'))""", move_id, project_id, move_id):
         raise RepoError(409, 'This move is not waiting for you')
     background.add_task(run_move, project_id, move_id)
     return {'started': True}
@@ -1466,7 +1551,7 @@ async def run_move(project_id, move_id):
         if state['secretsMode'] == 'cloudhop':
             for item in db.all('SELECT name, value_enc FROM project_secrets WHERE project_id = ?', project_id):
                 if item['name'] in plan['secrets']:
-                    secrets[item['name']] = decrypt(item['value_enc'], env['ENCRYPTION_KEY'], f"{project_id}:{item['name']}")
+                    secrets[item['name']] = decrypt_with_env(env, item['value_enc'], f"{project_id}:{item['name']}")
 
         if steps['create']['status'] != 'done':
             mark('create', 'running')
@@ -1563,7 +1648,7 @@ async def run_move(project_id, move_id):
         mark('old', 'pending', 'Your old site is still live. Pause it or delete it when you are ready.')
 
         fresh = {**site, 'platform': plan['to'], 'accountId': account['id'], 'variables': hosting.moved_variables(plan['to'], plan, current),
-                 'settings': plan['settings'], 'branch': (current or {}).get('branch'),
+                 'settings': plan['settings'], 'branch': branch,
                  'domains': site.get('domains') or [], 'manageUrl': site.get('manageUrl') or adapter.settings_url(site)}
         set_hosting(row, {'previous': current, 'current': fresh})
         db.run('UPDATE projects SET url = ?, active = ?, previous = ? WHERE id = ?', site['url'], plan['to'], (current or {}).get('platform'), project_id)
@@ -1661,7 +1746,12 @@ async def pause_site(project_id: str, request: Request, session=Session):
         raise RepoError(400, f"{hosting.PLATFORM_TARGETS[site['platform']]['name']} cannot pause a site. Delete it yourself from its settings: {site.get('deleteUrl') or site.get('manageUrl')}")
     account = get_row('accounts', site['accountId'], session['user']['id'])
     await hosting.SITES[site['platform']].pause(platform_token(account), site)
-    set_hosting(row, {which: {**site, 'paused': True}})
+    def paused(stored):
+        # A move may have finished meanwhile and shifted this site from current to previous: mark it where it is now,
+        # with what the platform's pause recorded on it (Heroku keeps the dyno count to restore).
+        return {slot: {**value, **site, 'paused': True} for slot in ('current', 'previous')
+                if (value := stored.get(slot)) and site_key(value) == site_key(site)}
+    set_hosting(row, paused)
     report(row['id'], 'paused', {'platform': site['platform'], 'name': site['name'], 'by': session['user']['login']})
     return {'paused': True}
 

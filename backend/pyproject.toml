@@ -4,6 +4,9 @@ version = "0.1.0"
 description = "Cloudhop API: deploy a repo to your own cloud and switch clouds with approval."
 requires-python = ">=3.11"
 license = "MIT"
+# Ranges for the package; installs use requirements.lock (and requirements-dev.lock in CI). After changing these:
+#   uv pip compile pyproject.toml --universal --python-version 3.12 --generate-hashes -o requirements.lock
+#   uv pip compile pyproject.toml --extra dev --universal --python-version 3.12 --generate-hashes -o requirements-dev.lock
 dependencies = [
   "fastapi>=0.115",
   "uvicorn[standard]>=0.30",
