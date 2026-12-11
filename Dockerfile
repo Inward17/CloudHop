@@ -5,12 +5,10 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATABASE_PATH=/data/cloudhop.db
 
 WORKDIR /app/backend
-# Dependencies only, from pyproject.toml, in their own layer. The app itself is not pip-installed: it finds its
-# templates and the frontend next to its own files.
-COPY backend/pyproject.toml ./
-RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
- && pip install --no-cache-dir -r /tmp/requirements.txt \
- && rm /tmp/requirements.txt
+# Dependencies only, at the exact versions and hashes in the lockfile, in their own layer. The app itself is not
+# pip-installed: it finds its templates and the frontend next to its own files.
+COPY backend/requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock && rm requirements.lock
 
 COPY backend/cloudhop ./cloudhop
 COPY backend/templates ./templates

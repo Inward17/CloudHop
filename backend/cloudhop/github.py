@@ -74,6 +74,8 @@ async def installation_token(env, installation_id):
     if cached and cached[1] > now_ms() + 60_000:
         return cached[0]
     result = await github_api(f'/app/installations/{installation_id}/access_tokens', app_jwt(env['GITHUB_APP_ID'], env['GITHUB_APP_PRIVATE_KEY']), method='POST')
+    for stale in [key for key, (_token, expires) in _installation_tokens.items() if expires <= now_ms()]:
+        del _installation_tokens[stale]
     _installation_tokens[installation_id] = (result['token'], parse_date_ms(result['expires_at']) or int(time.time() * 1000))
     return result['token']
 
@@ -87,7 +89,28 @@ async def installation_owner(env, installation_id):
     return (await installation_details(env, installation_id))['account']['login']
 
 
+_manifests = {}  # 'owner/name' -> (monotonic time, result)
+MANIFEST_SECONDS = 600
+
+
 async def fetch_manifests(repo, token=None):
+    """Cached for ten minutes per repo: without a GITHUB_TOKEN, GitHub allows the whole server 60 requests an hour."""
+    key, now = f"{repo['owner']}/{repo['repo']}".lower(), time.monotonic()
+    if key in _manifests and now - _manifests[key][0] < MANIFEST_SECONDS:
+        return _manifests[key][1]
+    try:
+        result = await _fetch_manifests(repo, token)
+    except RepoError as error:
+        if error.status == 429 and not token:
+            raise RepoError(429, 'GitHub rate limit reached: without a GITHUB_TOKEN this server may read 60 times an hour. Set GITHUB_TOKEN (see docs/setup.md) or try again later.') from error
+        raise
+    if len(_manifests) > 500:
+        _manifests.clear()  # ponytail: drop all past 500 repos; an LRU if that ever matters.
+    _manifests[key] = (now, result)
+    return result
+
+
+async def _fetch_manifests(repo, token=None):
     """Public repos only. `token` is the server's own GitHub token, there to raise the rate limit; it may reach private
     repos, and anyone signed in can ask for any repo here, so a repo that is not public is refused before reading."""
     owner, name = repo['owner'], repo['repo']

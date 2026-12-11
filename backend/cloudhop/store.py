@@ -16,6 +16,17 @@ def sha256(text):
     return base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
 
 
+def key_bytes(value):
+    """How many bytes an ENCRYPTION_KEY holds when written as hex or base64; 0 for any other text (a passphrase)."""
+    try:
+        return len(bytes.fromhex(value))
+    except ValueError:
+        try:
+            return len(base64.b64decode(value, validate=True))
+        except ValueError:
+            return 0
+
+
 def _aes(secret):
     return AESGCM(hashlib.sha256(secret.encode()).digest())
 

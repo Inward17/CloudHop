@@ -170,7 +170,11 @@ def key_access(kind):
 
 
 def _take_quota(user_id):
-    calls, now = _recent_calls[user_id], time.monotonic()
+    now = time.monotonic()
+    if len(_recent_calls) > 1000:  # Forget users with no calls in the last hour, so the counter cannot grow without end.
+        for idle in [key for key, recent in _recent_calls.items() if not recent or now - recent[-1] > 3600]:
+            del _recent_calls[idle]
+    calls = _recent_calls[user_id]
     while calls and now - calls[0] > 3600:
         calls.popleft()
     if len(calls) >= HOURLY_LIMIT:

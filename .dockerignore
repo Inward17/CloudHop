@@ -1,6 +1,6 @@
 # Only what the image needs. Secrets and local data never go in: backend/.env and the database stay on this machine.
 **
-!backend/pyproject.toml
+!backend/requirements.lock
 !backend/cloudhop/**
 !backend/templates/**
 !frontend/public/**
