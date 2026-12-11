@@ -1563,8 +1563,19 @@ def move_plan(repo, source, target_platform, stored_secret_names, detected=None,
 
 
 async def wait_for_deploy(adapter, token, site, deployment_id, attempts=None, delay=5):
+    failures = 0
     for _ in range(attempts or getattr(adapter, 'deploy_attempts', 60)):
-        state, message = await adapter.deployment_state(token, site, deployment_id)
+        try:
+            state, message = await adapter.deployment_state(token, site, deployment_id)
+            failures = 0
+        except (PlatformUnavailable, PlatformError) as error:
+            # A blip while polling is not a failed build: raising here would make "Continue" build it a second time.
+            transient = isinstance(error, PlatformUnavailable) or error.http_status >= 500 or error.http_status == 429
+            failures += 1
+            if not transient or failures >= 3:
+                raise
+            await asyncio.sleep(delay)
+            continue
         if state in ('READY', 'ERROR', 'CANCELED'):
             return state, message
         await asyncio.sleep(delay)

@@ -43,6 +43,8 @@ from .timeutil import js_round, now_ms, parse_date_ms
 log = logging.getLogger('cloudhop')
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DAY = 24 * 3600 * 1000
+HOUR = 3600 * 1000
+REPORTS_PER_HOUR = 300
 ACTIONS = {'verify', 'plan', 'deploy', 'switch', 'rollback', 'destroy', 'report'}
 # Reports that move the active-cloud pointer, and the approved action each must belong to.
 # Reports older than this are deleted by the background job.
@@ -418,6 +420,10 @@ async def receive_report(request: Request):
     if len(raw) > 20_000:
         raise RepoError(413, 'Report too large')
     if body['event'] not in STATE_EVENTS:
+        # Each 20 KB row lives REPORT_DAYS: a leaked report token must not fill the database. A pipeline sends a few
+        # reports per run, so this cap is far above real use. State reports are limited by approved runs instead.
+        if db.one('SELECT COUNT(*) AS n FROM reports WHERE project_id = ? AND at > ?', row['id'], now_ms() - HOUR)['n'] >= REPORTS_PER_HOUR:
+            raise RepoError(429, 'Too many reports for this project in the last hour')
         writes = [('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw))]
         if body['event'] == 'report' and isinstance(body.get('requestId'), str) and body['requestId']:
             # The daily refresh this answers is done (see daily_report). One transaction with the report itself, so a
@@ -576,6 +582,8 @@ async def delete_profile(request: Request, session=Session):
         raise RepoError(400, 'Type your username to confirm')
     user_id = session['user']['id']
     mine = 'SELECT id FROM projects WHERE user_id = ?'
+    if db.one(f"SELECT 1 FROM moves WHERE project_id IN ({mine}) AND status IN ('running', 'waiting')", user_id):
+        raise RepoError(409, 'A move is not finished. Finish it on its Hosting tab first, so the new site is not left untracked.')
     db.batch([
         (f'DELETE FROM project_secrets WHERE project_id IN ({mine})', (user_id,)),
         (f'DELETE FROM moves WHERE project_id IN ({mine})', (user_id,)),
@@ -887,6 +895,8 @@ async def delete_project(project_id: str, request: Request, session=Session):
     body = await read_json(request)
     if body.get('confirm') != row['repo']:
         raise RepoError(400, 'Type the repo name to confirm')
+    if db.one("SELECT 1 FROM moves WHERE project_id = ? AND status IN ('running', 'waiting')", row['id']):
+        raise RepoError(409, 'A move for this project is not finished. Finish it on the Hosting tab first, so the new site is not left untracked.')
     db.batch([
         ('DELETE FROM project_secrets WHERE project_id = ?', (row['id'],)),
         ('DELETE FROM moves WHERE project_id = ?', (row['id'],)),
@@ -1229,10 +1239,20 @@ def platform_accounts(user_id):
     return [row for row in db.all('SELECT * FROM accounts WHERE user_id = ? ORDER BY created_at', user_id) if row['kind'] in SITE_ACCOUNT]
 
 
+def site_key(site):
+    """What identifies a site: the same id can exist in two Northflank projects or two Cloudflare accounts."""
+    return tuple(site.get(key) for key in ('platform', 'accountId', 'scope', 'id'))
+
+
 def set_hosting(row, update):
-    current = json.loads(row.get('hosting') or '{}')
-    current.update(update)
-    db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps(current), row['id'])
+    """Merges into the stored hosting, read again under the lock: callers hold `row` across slow platform calls (a move
+    for minutes), so merging into their copy would undo a pause or a move that finished meanwhile. `update` is a dict,
+    or a function of the stored hosting that returns one."""
+    with db.locked():
+        stored = db.one('SELECT hosting FROM projects WHERE id = ?', row['id'])
+        current = json.loads((stored or {}).get('hosting') or '{}')
+        current.update(update(current) if callable(update) else update)
+        db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps(current), row['id'])
     return current
 
 
@@ -1375,7 +1395,11 @@ async def make_move_plan(row, user_id, target, account_id):
         log.warning('could not read the repo for %s', row['repo'], exc_info=True)
     plan = {**hosting.move_plan(row['repo'], current, target, stored_secret_names(project_id), detected, default_branch), 'accountId': account['id']}
     move_id = str(uuid.uuid4())
-    db.run('INSERT INTO moves (id, project_id, created_at, status, plan, state) VALUES (?, ?, ?, ?, ?, ?)', move_id, row['id'], now_ms(), 'planned', json.dumps(plan), '{}')
+    db.batch([
+        # Only the newest plan can be approved: an older one, still shown nowhere, would start a second move.
+        ("UPDATE moves SET status = 'superseded' WHERE project_id = ? AND status = 'planned'", (row['id'],)),
+        ('INSERT INTO moves (id, project_id, created_at, status, plan, state) VALUES (?, ?, ?, ?, ?, ?)', (move_id, row['id'], now_ms(), 'planned', json.dumps(plan), '{}')),
+    ])
     return public_move(get_move(project_id, move_id))
 
 
@@ -1406,8 +1430,9 @@ async def approve_move(project_id: str, move_id: str, request: Request, backgrou
         raise RepoError(400, f"Cloudhop cannot add secrets on {hosting.PLATFORM_TARGETS[plan['to']]['name']}. Choose to add them yourself.")
     state = {'secretsMode': mode, 'steps': {step['id']: {'status': 'pending'} for step in plan['steps']}, 'by': session['user']['login']}
     # Only one approval can start it, even when two arrive at once.
-    if not db.run("UPDATE moves SET status = 'running', state = ? WHERE id = ? AND status = 'planned'", json.dumps(state), move_id):
-        raise RepoError(409, 'This move was already started')
+    if not db.run("""UPDATE moves SET status = 'running', state = ? WHERE id = ? AND status = 'planned'
+                     AND NOT EXISTS (SELECT 1 FROM moves WHERE project_id = ? AND status IN ('running', 'waiting'))""", json.dumps(state), move_id, row['id']):
+        raise RepoError(409, 'This move was already started, or another move for this project is not finished')
     report(row['id'], 'move_started', {'to': plan['to'], 'by': session['user']['login']})
     background.add_task(run_move, project_id, move_id)
     return {'started': True}
@@ -1418,7 +1443,8 @@ def continue_move(project_id: str, move_id: str, background: BackgroundTasks, se
     """After the user did their part (added secrets, installed the platform's GitHub app), pick up where it stopped."""
     get_row('projects', project_id, session['user']['id'])
     get_move(project_id, move_id)
-    if not db.run("UPDATE moves SET status = 'running' WHERE id = ? AND status IN ('waiting', 'failed')", move_id):
+    if not db.run("""UPDATE moves SET status = 'running' WHERE id = ? AND status IN ('waiting', 'failed')
+                     AND NOT EXISTS (SELECT 1 FROM moves WHERE project_id = ? AND id != ? AND status IN ('running', 'waiting'))""", move_id, project_id, move_id):
         raise RepoError(409, 'This move is not waiting for you')
     background.add_task(run_move, project_id, move_id)
     return {'started': True}
@@ -1555,7 +1581,7 @@ async def run_move(project_id, move_id):
         mark('old', 'pending', 'Your old site is still live. Pause it or delete it when you are ready.')
 
         fresh = {**site, 'platform': plan['to'], 'accountId': account['id'], 'variables': hosting.moved_variables(plan['to'], plan, current),
-                 'settings': plan['settings'], 'branch': (current or {}).get('branch'),
+                 'settings': plan['settings'], 'branch': branch,
                  'domains': site.get('domains') or [], 'manageUrl': site.get('manageUrl') or adapter.settings_url(site)}
         set_hosting(row, {'previous': current, 'current': fresh})
         db.run('UPDATE projects SET url = ?, active = ?, previous = ? WHERE id = ?', site['url'], plan['to'], (current or {}).get('platform'), project_id)
@@ -1653,7 +1679,12 @@ async def pause_site(project_id: str, request: Request, session=Session):
         raise RepoError(400, f"{hosting.PLATFORM_TARGETS[site['platform']]['name']} cannot pause a site. Delete it yourself from its settings: {site.get('deleteUrl') or site.get('manageUrl')}")
     account = get_row('accounts', site['accountId'], session['user']['id'])
     await hosting.SITES[site['platform']].pause(platform_token(account), site)
-    set_hosting(row, {which: {**site, 'paused': True}})
+    def paused(stored):
+        # A move may have finished meanwhile and shifted this site from current to previous: mark it where it is now,
+        # with what the platform's pause recorded on it (Heroku keeps the dyno count to restore).
+        return {slot: {**value, **site, 'paused': True} for slot in ('current', 'previous')
+                if (value := stored.get(slot)) and site_key(value) == site_key(site)}
+    set_hosting(row, paused)
     report(row['id'], 'paused', {'platform': site['platform'], 'name': site['name'], 'by': session['user']['login']})
     return {'paused': True}
 
