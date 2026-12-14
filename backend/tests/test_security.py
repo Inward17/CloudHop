@@ -9,7 +9,11 @@ from fastapi.testclient import TestClient
 
 from cloudhop import agent, auth, db, net
 from cloudhop.errors import RepoError
-from cloudhop.main import app, check_repo_allowed, interrupted_moves
+from cloudhop.main import app
+from cloudhop.web import check_repo_allowed
+from cloudhop.jobs import interrupted_moves
+from cloudhop import web
+from cloudhop.routes import signin as signin_routes
 
 ORIGIN = {'Origin': 'http://localhost:5173'}
 
@@ -87,7 +91,6 @@ def test_agent_never_reads_likely_secret_files():
 
 
 def test_old_github_app_account_asks_for_reconnect_and_reconnecting_saves_its_repos(client, monkeypatch, fake_hosts):
-    from cloudhop import main
     monkeypatch.setenv('GITHUB_CLIENT_ID', 'cid')
     monkeypatch.setenv('GITHUB_CLIENT_SECRET', 'secret')
     monkeypatch.setenv('GITHUB_APP_ID', '1')
@@ -96,7 +99,7 @@ def test_old_github_app_account_asks_for_reconnect_and_reconnecting_saves_its_re
 
     async def owner(_env, _installation):
         return 'acme'
-    monkeypatch.setattr(main, 'installation_owner', owner)
+    monkeypatch.setattr(signin_routes, 'installation_owner', owner)
     assert client.post('/api/auth/login', json={'token': 'test-admin-token'}, headers=ORIGIN).status_code == 200
     db.run("INSERT INTO accounts (id, user_id, kind, label, data, created_at) VALUES ('a1', ?, 'github_app', 'acme', ?, 1)",
            auth.LOCAL_ADMIN, json.dumps({'installationId': '42', 'owner': 'acme'}))
@@ -143,8 +146,7 @@ def _app_project(client, monkeypatch, permission_route):
 
 
 def test_github_app_access_is_rechecked_so_people_removed_from_a_repo_lose_it(client, fake_hosts, monkeypatch):
-    from cloudhop import main
-    main._repo_access.clear()
+    web._repo_access.clear()
     # GitHub now says this person may only read the repo: an org removed their write access after the install.
     routes = _app_project(client, monkeypatch, {'permission': 'read', 'user': {'id': 7, 'login': 'octo'}})
     hosts = fake_hosts(routes)
@@ -154,25 +156,24 @@ def test_github_app_access_is_rechecked_so_people_removed_from_a_repo_lose_it(cl
     assert not any('dispatches' in call['url'] for call in hosts.calls), 'the installation token was used on a repo the person lost'
 
     # Someone else now holds the login: a permission that belongs to another GitHub user does not count.
-    main._repo_access.clear()
+    web._repo_access.clear()
     hosts = fake_hosts({**routes, 'GET api.github.com/repos/acme/shop/collaborators/octo/permission': {'permission': 'admin', 'user': {'id': 99, 'login': 'octo'}}})
     assert client.post('/api/projects/p1/run', json=deploy, headers=ORIGIN).status_code == 403
 
     # Not a collaborator at all.
-    main._repo_access.clear()
+    web._repo_access.clear()
     fake_hosts({**routes, 'GET api.github.com/repos/acme/shop/collaborators/octo/permission': httpx.Response(404, json={'message': 'Not Found'})})
     assert client.post('/api/projects/p1/run', json=deploy, headers=ORIGIN).status_code == 403
 
     # Still a writer: the action goes ahead.
-    main._repo_access.clear()
+    web._repo_access.clear()
     hosts = fake_hosts({**routes, 'GET api.github.com/repos/acme/shop/collaborators/octo/permission': {'permission': 'write', 'user': {'id': 7, 'login': 'octo'}}})
     assert client.post('/api/projects/p1/run', json=deploy, headers=ORIGIN).status_code == 202
     assert any('dispatches' in call['url'] for call in hosts.calls)
 
 
 def test_analyze_never_reads_private_repos_with_the_servers_token(client, fake_hosts, monkeypatch):
-    from cloudhop import main
-    monkeypatch.setitem(main.env, 'GITHUB_TOKEN', 'server-token')
+    monkeypatch.setitem(web.env, 'GITHUB_TOKEN', 'server-token')
     assert client.post('/api/auth/login', json={'token': 'test-admin-token'}, headers=ORIGIN).status_code == 200
     manifest = {
         'GET api.github.com/repos/acme/secret/git/trees/HEAD': {'tree': [{'path': 'package.json', 'type': 'blob', 'size': 40}], 'truncated': False},

@@ -351,7 +351,7 @@ def test_the_aws_role_cannot_tag_other_servers_into_its_project_or_copy_their_di
 
 def test_ssh_cloud_secrets_go_into_the_protected_environment_on_github():
     from cloudhop.generate import ssh_setup
-    from cloudhop.main import install_description
+    from cloudhop.web import install_description
     steps = ssh_setup('digitalocean', 'me/app', {'region': 'nyc1'}, 'github')
     assert 'Environments, cloudhop' in steps and 'New repository secret' not in steps
     assert 'Environments > cloudhop' in install_description('github', [])

@@ -8,7 +8,8 @@ import pytest
 import test_hosting
 from test_hosting import ORIGIN, routes, setup_project
 
-from cloudhop import db, hosting, main, providers
+from cloudhop import db, hosting, providers, store, web
+from cloudhop.routes import moves as move_routes
 
 client, fresh_db = test_hosting.client, test_hosting.fresh_db  # The same fixtures, used by name.
 
@@ -39,7 +40,7 @@ def test_hosting_writes_build_on_what_is_stored_now(client, fake_hosts):
     stale = db.one('SELECT * FROM projects WHERE id = ?', project)
     old = {'platform': 'cloudflare_pages', 'id': 'shop', 'name': 'shop'}
     db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps({'current': None, 'previous': {**old, 'paused': True}}), project)
-    main.set_hosting(stale, {'current': {'platform': 'vercel', 'id': 'prj_1'}})
+    move_routes.set_hosting(stale, {'current': {'platform': 'vercel', 'id': 'prj_1'}})
     stored = json.loads(db.one('SELECT hosting FROM projects WHERE id = ?', project)['hosting'])
     assert stored['previous']['paused'] is True and stored['current']['id'] == 'prj_1', 'the pause made meanwhile is kept'
 
@@ -100,8 +101,8 @@ def test_reports_that_change_nothing_are_capped_per_hour(client, fake_hosts):
     fake_hosts(routes())
     db.run("INSERT INTO users (id, login, created_at, last_login_at) VALUES ('u9', 'octo', 1, 1)")
     db.run("""INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, clouds, created_at)
-              VALUES ('p9', 'u9', 'github', 'acme/x', 'a1', ?, 'cloud', '{}', 1)""", main.sha256('report-token'))
-    db.batch([('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', ('p9', main.now_ms(), 'report', '{}'))] * main.REPORTS_PER_HOUR)
+              VALUES ('p9', 'u9', 'github', 'acme/x', 'a1', ?, 'cloud', '{}', 1)""", store.sha256('report-token'))
+    db.batch([('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', ('p9', web.now_ms(), 'report', '{}'))] * web.REPORTS_PER_HOUR)
     sent = client.post('/api/report', json={'event': 'report', 'cloud': 'aws'}, headers={'Authorization': 'Bearer report-token'})
     assert sent.status_code == 429
 
@@ -117,7 +118,7 @@ def test_pausing_marks_only_the_site_with_the_same_scope(client, fake_hosts, mon
     async def pause(_token, _site):
         return None
     monkeypatch.setattr(hosting.SITES['northflank'], 'pause', pause)
-    monkeypatch.setattr(main, 'platform_token', lambda _account: 'token')
+    monkeypatch.setattr(move_routes, 'platform_token', lambda _account: 'token')
     monkeypatch.setitem(hosting.PLATFORM_TARGETS['northflank'], 'pause', True)
     assert client.post(f'/api/projects/{project}/hosting/pause', json={'which': 'previous', 'approved': True}, headers=ORIGIN).status_code == 200
     stored = json.loads(db.one('SELECT hosting FROM projects WHERE id = ?', project)['hosting'])
