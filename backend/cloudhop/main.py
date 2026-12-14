@@ -294,10 +294,19 @@ async def daily_report(row, when):
         raise
 
 
+# Sites checked at the same time by the background job, so thousands of projects do not open thousands of connections at once.
+SCHEDULED_CONCURRENCY = 20
+
+
 async def scheduled(when_ms=None):
     when = datetime.fromtimestamp((when_ms or now_ms()) / 1000, tz=timezone.utc)
+    slots = asyncio.Semaphore(SCHEDULED_CONCURRENCY)
 
     async def one(row):
+        async with slots:
+            await each(row)
+
+    async def each(row):
         await check_site(row)
         # Once a day, ask the user's pipeline for cost and server data. Platform sites have no pipeline.
         if row['active'] in CLOUDS and (row.get('kind') or 'cloud') == 'cloud' and when.hour >= DAILY_REPORT_HOUR:
