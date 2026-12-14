@@ -7,7 +7,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from cloudhop import db, hosting, main
+from cloudhop import db, hosting, jobs, main, store, web
+from cloudhop.routes import moves as move_routes
 
 ORIGIN = {'Origin': 'http://localhost:5173'}
 
@@ -35,7 +36,7 @@ def test_deleting_the_profile_or_a_project_removes_its_runs_and_late_reports_wri
     assert client.request('DELETE', '/api/profile', json={'confirm': 'admin'}, headers=ORIGIN).status_code == 200
     assert db.all('SELECT * FROM runs') == []
     # A move still running for a deleted project.
-    main.report('p2', 'move_step', {'step': 'create', 'status': 'done'})
+    move_routes.report('p2', 'move_step', {'step': 'create', 'status': 'done'})
     assert db.all('SELECT * FROM reports') == []
 
 
@@ -59,16 +60,16 @@ def test_the_daily_refresh_catches_up_after_a_missed_tick_runs_once_a_day_and_wa
 
     async def access(_row):
         return adapter, {}, {}
-    monkeypatch.setattr(main, 'project_access', access)
+    monkeypatch.setattr(jobs, 'project_access', access)
     day = datetime(2026, 12, 10, tzinfo=timezone.utc)
-    monkeypatch.setattr(main, 'now_ms', lambda: int(day.replace(hour=7, minute=20).timestamp() * 1000))
+    monkeypatch.setattr(jobs, 'now_ms', lambda: int(day.replace(hour=7, minute=20).timestamp() * 1000))
 
-    asyncio.run(main.daily_report(row, day.replace(hour=7, minute=20)))
+    asyncio.run(jobs.daily_report(row, day.replace(hour=7, minute=20)))
     assert adapter.triggered == [], 'another run is going'
     adapter.busy = False
-    asyncio.run(main.daily_report(row, day.replace(hour=7, minute=25)))
+    asyncio.run(jobs.daily_report(row, day.replace(hour=7, minute=25)))
     assert [inputs['action'] for inputs in adapter.triggered] == ['report'], '07:25 catches up the missed 06:00 tick'
-    asyncio.run(main.daily_report(row, day.replace(hour=9)))
+    asyncio.run(jobs.daily_report(row, day.replace(hour=9)))
     assert len(adapter.triggered) == 1, 'once a day'
     assert db.one("SELECT requested_by FROM runs WHERE action = 'report'")['requested_by'] == 'cloudhop'
 
@@ -77,20 +78,20 @@ def test_a_daily_refresh_that_never_reports_back_is_asked_for_again_and_one_that
     db.run("INSERT INTO users (id, login, created_at, last_login_at) VALUES ('u1', 'octo', 1, 1)")
     add_project('u1')
     db.run('DELETE FROM runs')
-    db.run("UPDATE projects SET report_hash = ?", main.sha256('report-token'))
+    db.run("UPDATE projects SET report_hash = ?", store.sha256('report-token'))
     row = db.one('SELECT * FROM projects')
     adapter = FakeAdapter()
 
     async def access(_row):
         return adapter, {}, {}
-    monkeypatch.setattr(main, 'project_access', access)
+    monkeypatch.setattr(jobs, 'project_access', access)
     day = datetime(2026, 12, 10, tzinfo=timezone.utc)
     clock = {'now': day.replace(hour=6, minute=1)}
-    monkeypatch.setattr(main, 'now_ms', lambda: int(clock['now'].timestamp() * 1000))
+    monkeypatch.setattr(jobs, 'now_ms', lambda: int(clock['now'].timestamp() * 1000))
 
     def tick(hour, minute=0):
         clock['now'] = day.replace(hour=hour, minute=minute)
-        asyncio.run(main.daily_report(row, clock['now']))
+        asyncio.run(jobs.daily_report(row, clock['now']))
 
     tick(6, 1)
     tick(7)
@@ -112,8 +113,8 @@ def test_an_installation_on_a_later_page_is_still_found(fake_hosts):
         items = [{'id': 1000 + n} for n in range(100)] if page == 1 else [{'id': 42}]
         return httpx.Response(200, json={'installations': items})
     fake_hosts({'GET api.github.com/user/installations': installations})
-    assert asyncio.run(main.user_sees_installation('token', '42')) is True
-    assert asyncio.run(main.user_sees_installation('token', '7')) is False
+    assert asyncio.run(web.user_sees_installation('token', '42')) is True
+    assert asyncio.run(web.user_sees_installation('token', '7')) is False
 
 
 @pytest.mark.parametrize('response', [
@@ -151,7 +152,7 @@ def test_analyze_reads_a_repo_once_per_ten_minutes_and_explains_the_anonymous_li
 def test_a_refresh_is_not_counted_as_done_when_its_report_was_not_saved():
     db.run("INSERT INTO users (id, login, created_at, last_login_at) VALUES ('u1', 'octo', 1, 1)")
     add_project('u1')
-    db.run("UPDATE projects SET report_hash = ?", main.sha256('report-token'))
+    db.run("UPDATE projects SET report_hash = ?", store.sha256('report-token'))
     db.run("INSERT INTO runs (id, project_id, action, cloud, source, requested_by, at, status) VALUES ('daily', 'p1', 'report', 'aws', '', 'cloudhop', 1, 'requested')")
     db.run("CREATE TRIGGER no_reports BEFORE INSERT ON reports BEGIN SELECT RAISE(ABORT, 'disk full'); END")
     client = TestClient(main.app, base_url='http://localhost:5173', raise_server_exceptions=False)

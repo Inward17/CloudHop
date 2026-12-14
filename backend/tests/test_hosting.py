@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 
 from cloudhop import db, hosting
 from cloudhop.main import app
+from cloudhop import web
+from cloudhop.routes import moves as move_routes
 
 ORIGIN = {'Origin': 'http://localhost:5173'}
 REPO = 'acme/shop'
@@ -379,7 +381,6 @@ def test_a_dropped_connection_fails_the_move_safely_and_continue_finishes_it(cli
 def test_a_cancelled_move_is_not_swallowed(client, fake_hosts, monkeypatch):
     import asyncio
 
-    from cloudhop import main
     fake_hosts({**routes(), 'POST api.vercel.com/v11/projects': _drop})
     project, move_id = _start_move(client)
 
@@ -388,7 +389,7 @@ def test_a_cancelled_move_is_not_swallowed(client, fake_hosts, monkeypatch):
     monkeypatch.setattr(hosting.SITES['vercel'], 'create', cancelled)
     db.run("UPDATE moves SET status = 'running' WHERE id = ?", move_id)
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(main.run_move(project, move_id))
+        asyncio.run(move_routes.run_move(project, move_id))
     assert db.one('SELECT status FROM moves WHERE id = ?', move_id)['status'] == 'running', 'cancellation is passed on, not recorded as a failure'
 
 
@@ -645,14 +646,13 @@ def test_build_settings_written_into_workflows_cannot_carry_extra_yaml():
 
 
 def test_a_move_still_reads_secrets_saved_before_the_key_was_rotated(client, fake_hosts, monkeypatch):
-    from cloudhop import main
     hosts = fake_hosts(routes())
     project, cloudflare, vercel = setup_project(client)
     client.put(f'/api/projects/{project}/hosting/current', json={'accountId': cloudflare, 'siteId': 'shop'}, headers=ORIGIN)
     client.put(f'/api/projects/{project}/secrets', json={'values': {'STRIPE_KEY': 'sk_test_value'}}, headers=ORIGIN)
-    old = main.env['ENCRYPTION_KEY']
-    monkeypatch.setitem(main.env, 'ENCRYPTION_KEY', 'fedcba9876543210' * 4)
-    monkeypatch.setitem(main.env, 'ENCRYPTION_KEY_PREVIOUS', old)
+    old = web.env['ENCRYPTION_KEY']
+    monkeypatch.setitem(web.env, 'ENCRYPTION_KEY', 'fedcba9876543210' * 4)
+    monkeypatch.setitem(web.env, 'ENCRYPTION_KEY_PREVIOUS', old)
 
     plan = client.post(f'/api/projects/{project}/moves', json={'to': 'vercel', 'accountId': vercel}, headers=ORIGIN).json()
     assert client.post(f"/api/projects/{project}/moves/{plan['id']}/approve", json={'approved': True, 'secretsMode': 'cloudhop'}, headers=ORIGIN).status_code == 202

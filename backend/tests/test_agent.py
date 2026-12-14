@@ -243,7 +243,7 @@ def test_rejected_own_key_says_so_and_never_uses_cloudhops(web, monkeypatch):
 def test_one_users_key_is_not_used_for_another(web, monkeypatch):
     install_byok(monkeypatch)
     save_key(web)
-    from cloudhop.main import user_llm
+    from cloudhop.routes.projects import user_llm
     assert user_llm('someone-else') is None
 
 

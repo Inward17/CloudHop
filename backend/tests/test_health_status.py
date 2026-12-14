@@ -8,8 +8,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from cloudhop import db, main, oplog, status
+from cloudhop import db, oplog, status
 from cloudhop.main import app
+from cloudhop import jobs, web
 
 ORIGIN = {'Origin': 'http://localhost:5173'}
 
@@ -69,7 +70,7 @@ def test_health_reports_process_database_and_jobs(client, monkeypatch):
     assert body['ok'] is True and body['checks'] == {'process': 'ok', 'database': 'ok', 'backgroundJobs': 'off'}
 
     # With the scheduler on: running and recent is ok; a stopped task or a long gap since the last run is a 503.
-    monkeypatch.setitem(main.env, 'CLOUDHOP_SCHEDULER', 'on')
+    monkeypatch.setitem(web.env, 'CLOUDHOP_SCHEDULER', 'on')
 
     class Task:
         def __init__(self, done):
@@ -78,20 +79,20 @@ def test_health_reports_process_database_and_jobs(client, monkeypatch):
         def done(self):
             return self._done
 
-    monkeypatch.setitem(main.JOBS, 'task', Task(False))
-    monkeypatch.setitem(main.JOBS, 'lastRun', main.now_ms())
+    monkeypatch.setitem(jobs.JOBS, 'task', Task(False))
+    monkeypatch.setitem(jobs.JOBS, 'lastRun', web.now_ms())
     assert client.get('/api/health').json()['checks']['backgroundJobs'] == 'ok'
-    monkeypatch.setitem(main.JOBS, 'lastRun', main.now_ms() - main.JOB_LATE_MS - 1000)
+    monkeypatch.setitem(jobs.JOBS, 'lastRun', web.now_ms() - jobs.JOB_LATE_MS - 1000)
     response = client.get('/api/health')
     assert response.status_code == 503 and response.json()['checks']['backgroundJobs'] == 'late'
-    monkeypatch.setitem(main.JOBS, 'task', Task(True))
+    monkeypatch.setitem(jobs.JOBS, 'task', Task(True))
     assert client.get('/api/health').json()['checks']['backgroundJobs'] == 'stopped'
 
 
 def test_health_is_503_when_the_database_fails(client, monkeypatch):
     def broken(*_args):
         raise RuntimeError('disk I/O error')
-    monkeypatch.setattr(main.db, 'one', broken)
+    monkeypatch.setattr(db, 'one', broken)
     response = client.get('/api/health')
     assert response.status_code == 503 and response.json()['checks']['database'] == 'failing'
 
@@ -185,14 +186,14 @@ def test_operator_log_is_admin_only(client, monkeypatch):
     regular = github_user('octo')
     assert client.get('/api/ops/logs', headers=regular).status_code == 403
     assert client.get('/api/auth/me', headers=regular).json()['user']['operator'] is False
-    monkeypatch.setitem(main.env, 'OPERATOR_GITHUB_USERS', 'someone, Octo')
+    monkeypatch.setitem(web.env, 'OPERATOR_GITHUB_USERS', 'someone, Octo')
     assert client.get('/api/ops/logs', headers=regular).status_code == 200
     assert client.get('/api/auth/me', headers=regular).json()['user']['operator'] is True
     # The local admin is an operator only while admin sign-in is allowed (never on an https site).
     sign_in(client)
     assert client.get('/api/ops/logs').status_code == 200
-    monkeypatch.setitem(main.env, 'PUBLIC_URL', 'https://cloudhop.example')
-    assert main.is_operator(main.env, db.one("SELECT * FROM users WHERE id = 'local-admin'")) is False
+    monkeypatch.setitem(web.env, 'PUBLIC_URL', 'https://cloudhop.example')
+    assert web.is_operator(web.env, db.one("SELECT * FROM users WHERE id = 'local-admin'")) is False
 
 
 def test_failed_slow_and_provider_errors_are_recorded(client, fake_hosts, monkeypatch):
@@ -250,7 +251,7 @@ def test_operator_log_is_bounded(monkeypatch):
 def test_old_entries_expire_without_the_background_job(monkeypatch):
     # CLOUDHOP_SCHEDULER=off (as in these tests): prune() never runs, yet nothing older than RETENTION_DAYS is kept or shown.
     oplog.record('warning', 'old')
-    db.run('UPDATE ops_log SET at = ?', main.now_ms() - (oplog.RETENTION_DAYS + 1) * main.DAY)
+    db.run('UPDATE ops_log SET at = ?', web.now_ms() - (oplog.RETENTION_DAYS + 1) * web.DAY)
     assert oplog.entries() == [] and db.all('SELECT * FROM ops_log') == [], 'reading deletes it too'
     oplog.record('warning', 'new')
     assert [row['message'] for row in db.all('SELECT message FROM ops_log')] == ['new']

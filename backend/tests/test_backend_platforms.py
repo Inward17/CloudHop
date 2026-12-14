@@ -11,6 +11,7 @@ from cloudhop import db
 from cloudhop.analyze import analyze_files
 from cloudhop.main import app
 from cloudhop.portability import portability_report
+from cloudhop.routes import moves as move_routes
 
 CONVEX = 'api.convex.dev/v1'
 SUPABASE = 'api.supabase.com/v1'
@@ -73,9 +74,9 @@ def test_supabase_token_is_checked_and_lists_projects_with_their_organization(cl
 def test_backend_accounts_are_not_hosting_targets(client, fake_hosts):
     fake_hosts({f'GET {SUPABASE}/organizations': [{'id': 'org1', 'name': 'Acme'}]})
     assert save(client, 'supabase', 'sbp_0123456789abcdefghij').status_code == 201
-    from cloudhop import hosting, main
-    assert 'supabase' not in main.SITE_ACCOUNT and 'convex' not in main.SITE_ACCOUNT
-    assert not {'supabase', 'convex', 'firebase'} & (set(main.SITE_ACCOUNT) | set(hosting.PLATFORM_TARGETS))
+    from cloudhop import hosting
+    assert 'supabase' not in move_routes.SITE_ACCOUNT and 'convex' not in move_routes.SITE_ACCOUNT
+    assert not {'supabase', 'convex', 'firebase'} & (set(move_routes.SITE_ACCOUNT) | set(hosting.PLATFORM_TARGETS))
 
 
 def test_hosted_backends_are_detected_with_evidence_and_stay_portable():
