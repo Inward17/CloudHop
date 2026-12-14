@@ -4,11 +4,17 @@
 //   k6 run -e PROFILE=spike load.js   jump to 500 users for a minute
 import http from 'k6/http';
 import { check, sleep } from 'k6';
+import exec from 'k6/execution';
+import { Counter } from 'k6/metrics';
 
 const BASE = __ENV.BASE || 'http://localhost:8799';
 const ORIGIN = { Origin: BASE };
 const SPIKE = __ENV.PROFILE === 'spike';
 const length = SPIKE ? '70s' : '3m';
+// Reports rotate over seed.py's report-only projects, so a run on a fresh database stays under the per-project cap.
+const REPORT_PROJECTS = 100;
+const reportsAccepted = new Counter('reports_accepted');
+const reportsCapped = new Counter('reports_capped');
 
 export const options = {
   scenarios: {
@@ -23,13 +29,16 @@ export const options = {
   },
   thresholds: {
     http_req_failed: ['rate<0.01'],
+    checks: ['rate>0.99'],
+    // Capped reports mean the database was not fresh or the rate outgrew the report projects: the run would measure the cap.
+    reports_capped: ['count==0'],
     'http_req_duration{scenario:dashboard}': ['p(95)<800'],
     'http_req_duration{scenario:health}': ['p(95)<200'],
   },
 };
 
-// 429 from the report cap (REPORTS_PER_HOUR per project) is the cap working, not a failure.
-http.setResponseCallback(http.expectedStatuses({ min: 200, max: 299 }, 429));
+// Only reports may answer 429 (the per-project cap) without counting as a failed request; they are counted apart.
+const reportStatuses = http.expectedStatuses({ min: 200, max: 299 }, 429);
 
 export function setup() {
   const login = http.post(`${BASE}/api/auth/login`, JSON.stringify({ token: 'load-admin-token' }), { headers: { ...ORIGIN, 'Content-Type': 'application/json' } });
@@ -58,6 +67,10 @@ export function health() {
 
 export function report() {
   const body = JSON.stringify({ event: 'report', cloud: 'aws', costMonthToDate: 4.2 });
-  const response = http.post(`${BASE}/api/report`, body, { headers: { Authorization: 'Bearer load-report-token', 'Content-Type': 'application/json' }, tags: { name: 'report' } });
-  check(response, { 'report accepted or capped': (r) => r.status === 200 || r.status === 429 });
+  const token = `load-report-token-${exec.scenario.iterationInTest % REPORT_PROJECTS}`;
+  const response = http.post(`${BASE}/api/report`, body, {
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, tags: { name: 'report' }, responseCallback: reportStatuses,
+  });
+  if (response.status === 429) reportsCapped.add(1);
+  check(response, { 'report accepted': (r) => r.status === 200 }) && reportsAccepted.add(1);
 }

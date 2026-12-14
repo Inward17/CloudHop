@@ -21,7 +21,7 @@ Plug and play today means: any of four code hosts (GitHub, GitLab, Bitbucket, Az
 
 ## Load
 
-One Cloudhop process serves about 60 dashboard loads a second before it slows down. The k6 scripts, how to run them and the latest results are in [backend/scripts/loadtest](../backend/scripts/loadtest/README.md).
+One Cloudhop process serves about 60 dashboard loads a second before it slows down, fewer while pipeline reports arrive: each accepted report costs about 65 ms of server time. The k6 scripts, how to run them and the latest results are in [backend/scripts/loadtest](../backend/scripts/loadtest/README.md).
 
 ## Supported devices
 
