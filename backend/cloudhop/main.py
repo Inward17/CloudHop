@@ -294,23 +294,27 @@ async def daily_report(row, when):
         raise
 
 
-# Sites checked at the same time by the background job, so thousands of projects do not open thousands of connections at once.
-SCHEDULED_CONCURRENCY = 20
+# How many uptime checks and daily report requests the background job runs at once, so thousands of projects do not
+# open thousands of connections together. They have separate limits, so slow report calls never hold up uptime checks.
+# Capacity: a check that gets no answer takes about 10 s (longer if it follows redirects), so 20 at a time is about 120
+# unreachable sites a minute, or 600 per 5-minute run. A run that takes longer delays the next one; /api/health shows
+# "late" after two missed runs. Reachable sites answer in well under a second, so the real limit is much higher.
+CHECK_CONCURRENCY = 20
+REPORT_CONCURRENCY = 5
 
 
 async def scheduled(when_ms=None):
     when = datetime.fromtimestamp((when_ms or now_ms()) / 1000, tz=timezone.utc)
-    slots = asyncio.Semaphore(SCHEDULED_CONCURRENCY)
+    check_slots = asyncio.Semaphore(CHECK_CONCURRENCY)
+    report_slots = asyncio.Semaphore(REPORT_CONCURRENCY)
 
     async def one(row):
-        async with slots:
-            await each(row)
-
-    async def each(row):
-        await check_site(row)
+        async with check_slots:
+            await check_site(row)
         # Once a day, ask the user's pipeline for cost and server data. Platform sites have no pipeline.
         if row['active'] in CLOUDS and (row.get('kind') or 'cloud') == 'cloud' and when.hour >= DAILY_REPORT_HOUR:
-            await daily_report(row, when)
+            async with report_slots:
+                await daily_report(row, when)
 
     results = await asyncio.gather(*(one(row) for row in db.all('SELECT * FROM projects WHERE url IS NOT NULL')), return_exceptions=True)
     for result in results:
