@@ -19,6 +19,10 @@ What is verified and how, supported devices, and current limits.
 
 Plug and play today means: any of four code hosts (GitHub, GitLab, Bitbucket, Azure DevOps), deployed to AWS, GCP, DigitalOcean, Hetzner or a Hostinger VPS you already have, switchable between any of them. Apps must be Node or Python, or bring a Dockerfile, and use Postgres and Redis at most. Azure, managed databases and other datastores are not supported yet.
 
+## Load
+
+One Cloudhop process serves about 60 dashboard loads a second before it slows down. The k6 scripts, how to run them and the latest results are in [backend/scripts/loadtest](../backend/scripts/loadtest/README.md).
+
 ## Supported devices
 
 Phones from 320 px wide, tablets, laptops and large screens. Light and dark themes: the first visit follows the device's setting, and the button in the top bar switches between light and dark and remembers the choice on that browser. Touch screens get 44 px tap targets, 16 px inputs (so iOS Safari does not zoom), tap-to-read chart values and safe-area spacing on notched phones. Charts all have a table view. Text uses Space Grotesk, the same typeface as the website, served from the dashboard itself (no font service), with the system font as fallback.
