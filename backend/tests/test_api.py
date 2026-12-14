@@ -7,7 +7,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cloudhop import auth, db
-from cloudhop.main import app, scheduled
+from cloudhop.main import app
+from cloudhop.jobs import scheduled
+from cloudhop import web
+from cloudhop.routes import logs as log_routes
+from cloudhop.routes import projects as project_routes
 
 ORIGIN = {'Origin': 'http://localhost:5173'}
 REPO = 'acme/shop'
@@ -336,7 +340,7 @@ def test_only_the_newest_approved_run_moves_the_app_and_only_once(client, fake_h
 
 
 def test_reported_addresses_must_be_a_public_server_address():
-    from cloudhop.main import deployed_url
+    from cloudhop.routes.projects import deployed_url
     assert deployed_url(f'http://{PUBLIC_HOST}') == f'http://{PUBLIC_HOST}'
     assert deployed_url(f'https://{PUBLIC_HOST}/') == f'https://{PUBLIC_HOST}/'
     for url in ['http://127-0-0-1.sslip.io', 'http://10-0-0-5.sslip.io', 'http://169-254-169-254.sslip.io', 'http://203-0-113-10.sslip.io',
@@ -463,9 +467,8 @@ def test_log_filters_apply_before_the_page_limit_and_pages_never_skip_shared_tim
 
 
 def test_log_pages_never_jump_past_unread_reports_when_the_scan_limit_is_hit(client, fake_hosts, monkeypatch):
-    from cloudhop import main
-    monkeypatch.setattr(main, 'LOG_BATCH', 5)
-    monkeypatch.setattr(main, 'LOG_SCAN_LIMIT', 10)
+    monkeypatch.setattr(log_routes, 'LOG_BATCH', 5)
+    monkeypatch.setattr(log_routes, 'LOG_SCAN_LIMIT', 10)
     sign_in(client)
     fake_hosts(github_routes())
     account = client.post('/api/accounts', json={'kind': 'github_token', 'token': TOKEN}, headers=ORIGIN).json()['id']
@@ -510,9 +513,8 @@ def test_home_spend_counts_each_reporting_account_once_even_after_a_reconnect(cl
 
 
 def test_a_matching_report_exactly_at_the_scan_boundary_is_returned_once(client, fake_hosts, monkeypatch):
-    from cloudhop import main
-    monkeypatch.setattr(main, 'LOG_BATCH', 5)
-    monkeypatch.setattr(main, 'LOG_SCAN_LIMIT', 10)
+    monkeypatch.setattr(log_routes, 'LOG_BATCH', 5)
+    monkeypatch.setattr(log_routes, 'LOG_SCAN_LIMIT', 10)
     sign_in(client)
     fake_hosts(github_routes())
     account = client.post('/api/accounts', json={'kind': 'github_token', 'token': TOKEN}, headers=ORIGIN).json()['id']
@@ -577,7 +579,8 @@ def test_cost_estimate_counts_every_standby_left_by_earlier_switches(client, fak
 
 
 def test_projects_saved_before_the_server_list_get_it_from_reports_or_show_no_estimate(client, fake_hosts, monkeypatch):
-    from cloudhop.main import DAY, billed_servers
+    from cloudhop.web import DAY
+    from cloudhop.routes.projects import billed_servers
     monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
     now = __import__('cloudhop.timeutil', fromlist=['now_ms']).now_ms()
     for project_id, created in (('recent', now - DAY), ('old', now - 400 * DAY)):
@@ -605,7 +608,6 @@ def test_a_first_deploy_that_never_reports_still_counts_its_server(client, fake_
 
 
 def test_server_list_changes_made_while_a_request_waits_are_kept(client, fake_hosts, monkeypatch):
-    from cloudhop import main
     sign_in(client)
     fake_hosts(github_routes())
     account = client.post('/api/accounts', json={'kind': 'github_token', 'token': TOKEN}, headers=ORIGIN).json()['id']
@@ -616,24 +618,24 @@ def test_server_list_changes_made_while_a_request_waits_are_kept(client, fake_ho
     servers = lambda: json.loads(db.one('SELECT servers FROM projects WHERE id = ?', project)['servers'])  # noqa: E731
 
     # A destroy of AWS is applied while a verify approval waits for the code host. The approval must not bring AWS back.
-    original_access = main.project_access
+    original_access = web.project_access
 
     async def access_while_aws_is_destroyed(row):
         db.run('''UPDATE projects SET servers = '["hetzner"]', previous = NULL WHERE id = ?''', row['id'])
         return await original_access(row)
-    monkeypatch.setattr(main, 'project_access', access_while_aws_is_destroyed)
+    monkeypatch.setattr(project_routes, 'project_access', access_while_aws_is_destroyed)
     assert client.post(f'/api/projects/{project}/run', json={'action': 'verify', 'cloud': 'hetzner', 'approved': True}, headers=ORIGIN).status_code == 202
     assert servers() == ['hetzner'], 'the approval wrote back the list it read before the destroy'
-    monkeypatch.setattr(main, 'project_access', original_access)
+    monkeypatch.setattr(project_routes, 'project_access', original_access)
 
     # The other way round: a switch to GCP is approved while a report's body is being read. The report keeps GCP.
-    original_read = main.read_json
+    original_read = web.read_json
 
     async def read_while_gcp_is_approved(request):
         db.run('''UPDATE projects SET servers = '["gcp", "hetzner"]' WHERE id = ?''', project)
         return await original_read(request)
-    monkeypatch.setattr(main, 'read_json', read_while_gcp_is_approved)
-    reported = client.post('/api/report', json={'event': 'deployed', 'cloud': 'hetzner', 'requestId': approved_run(project, 'deploy', 'hetzner', at=main.now_ms() + 1)},
+    monkeypatch.setattr(project_routes, 'read_json', read_while_gcp_is_approved)
+    reported = client.post('/api/report', json={'event': 'deployed', 'cloud': 'hetzner', 'requestId': approved_run(project, 'deploy', 'hetzner', at=web.now_ms() + 1)},
                            headers={'Authorization': f"Bearer {created['reportToken']}"}).json()
     assert reported['applied'] is True
     assert servers() == ['gcp', 'hetzner'], 'the report wrote back the list it read before the approval'
