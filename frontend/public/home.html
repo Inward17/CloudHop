@@ -10,12 +10,14 @@
 <link rel="stylesheet" href="home.css">
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to content</a>
 
 <header class="topbar away" id="topbar">
   <a class="word" href="#top" aria-label="Cloudhop home"><img src="logo.svg" width="28" height="28" alt="">Cloudhop</a>
   <div class="meta"><a href="https://github.com/Inward17/CloudHop">GitHub</a><a href="/#/signin">Sign in</a></div>
 </header>
 
+<main id="main" tabindex="-1">
 <!-- Opening scene, pinned: the LED field and beam behind the headline, then a glowing square opens into a room
      where the manifesto plays, line by line. -->
 <section class="opener" id="top" data-scene="opener">
@@ -219,18 +221,19 @@
     </div>
   </div>
 </section>
+</main>
 
 <footer>
   <div class="wrap">
     <div class="grid">
       <div style="display:grid;gap:18px;align-content:start">
         <div class="device"><div class="screen"><div class="matrix" data-terminal></div></div><div class="foot"><span><span class="led"></span>cloudhop</span><span class="keys">▪▪▪▪</span></div></div>
-        <a class="more" href="https://inward17.github.io/CloudHop/" style="color:var(--paper-2)">Open the demo <span>→</span></a>
+        <a class="more" href="https://inward17.github.io/CloudHop/" style="color:var(--paper-2)">Open the demo <span aria-hidden="true">→</span></a>
       </div>
-      <div><h4>Product</h4><ul><li><a href="#how">How it works</a></li><li><a href="#features">Features</a></li><li><a href="#providers">Providers</a></li><li><a href="https://inward17.github.io/CloudHop/approval-model/">Approval model</a></li><li><a href="https://inward17.github.io/CloudHop/compare/">Compare</a></li><li><a href="https://inward17.github.io/CloudHop/">Demo</a></li></ul></div>
-      <div><h4>Clouds</h4><ul><li><a href="https://inward17.github.io/CloudHop/aws-to-hetzner/">AWS to Hetzner</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#clouds">GCP</a></li><li><a href="https://inward17.github.io/CloudHop/docker-compose-to-digitalocean/">DigitalOcean</a></li><li><a href="https://inward17.github.io/CloudHop/deploy-to-hetzner/">Hetzner</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#clouds">Hostinger</a></li></ul></div>
-      <div><h4>Platforms</h4><ul><li><a href="https://inward17.github.io/CloudHop/vercel-to-netlify/">Vercel to Netlify</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#platforms">Cloudflare Pages</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#platforms">Render</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#platforms">All 12 platforms</a></li></ul></div>
-      <div><h4>Project</h4><ul><li><a href="https://github.com/Inward17/CloudHop">GitHub</a></li><li><a href="https://github.com/Inward17/CloudHop/blob/main/SECURITY.md">Security</a></li><li><a href="https://github.com/Inward17/CloudHop/blob/main/CONTRIBUTING.md">Contributing</a></li><li><a href="https://github.com/Inward17/CloudHop/blob/main/LICENSE">License</a></li></ul></div>
+      <div><h3>Product</h3><ul><li><a href="#how">How it works</a></li><li><a href="#features">Features</a></li><li><a href="#providers">Providers</a></li><li><a href="https://inward17.github.io/CloudHop/approval-model/">Approval model</a></li><li><a href="https://inward17.github.io/CloudHop/compare/">Compare</a></li><li><a href="https://inward17.github.io/CloudHop/">Demo</a></li></ul></div>
+      <div><h3>Clouds</h3><ul><li><a href="https://inward17.github.io/CloudHop/aws-to-hetzner/">AWS to Hetzner</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#clouds">GCP</a></li><li><a href="https://inward17.github.io/CloudHop/docker-compose-to-digitalocean/">DigitalOcean</a></li><li><a href="https://inward17.github.io/CloudHop/deploy-to-hetzner/">Hetzner</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#clouds">Hostinger</a></li></ul></div>
+      <div><h3>Platforms</h3><ul><li><a href="https://inward17.github.io/CloudHop/vercel-to-netlify/">Vercel to Netlify</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#platforms">Cloudflare Pages</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#platforms">Render</a></li><li><a href="https://inward17.github.io/CloudHop/providers/#platforms">All 12 platforms</a></li></ul></div>
+      <div><h3>Project</h3><ul><li><a href="https://github.com/Inward17/CloudHop">GitHub</a></li><li><a href="https://github.com/Inward17/CloudHop/blob/main/SECURITY.md">Security</a></li><li><a href="https://github.com/Inward17/CloudHop/blob/main/CONTRIBUTING.md">Contributing</a></li><li><a href="https://github.com/Inward17/CloudHop/blob/main/LICENSE">License</a></li></ul></div>
     </div>
     <div class="legal"><span>© 2026 Cloudhop contributors</span><span>Testing phase: use sandbox accounts.</span></div>
   </div>
