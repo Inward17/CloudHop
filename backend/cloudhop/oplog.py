@@ -42,7 +42,7 @@ PATTERNS = [
 SECRET_ENV = re.compile(r'KEY|TOKEN|SECRET|PASSWORD|PRIVATE|CREDENTIAL|DSN|DATABASE_URL', re.I)
 
 
-def redact(text):
+def redact(text, limit=2000):
     text = str(text)
     # The server's own secret settings, by value, in case one turns up without a telltale name next to it.
     for name, value in os.environ.items():
@@ -50,7 +50,7 @@ def redact(text):
             text = text.replace(value, '[redacted]')
     for pattern, replacement in PATTERNS:
         text = pattern.sub(replacement, text)
-    return text[:2000]
+    return text[:limit] if limit else text
 
 
 def record(kind, message, route=None, **detail):

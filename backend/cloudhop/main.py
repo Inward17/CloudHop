@@ -154,6 +154,9 @@ async def security_headers(request, call_next):
         if name == 'Strict-Transport-Security' and not str(env.get('PUBLIC_URL', '')).startswith('https://'):
             continue
         response.headers.setdefault(name, value)
+    if request.url.path.startswith('/api/'):
+        # API answers hold private data and secrets shown once (new tokens): no browser, proxy or CDN may keep them.
+        response.headers.setdefault('Cache-Control', 'no-store')
     return response
 
 

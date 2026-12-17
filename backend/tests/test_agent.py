@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from cloudhop import agent, db
 from cloudhop.main import app
+from cloudhop.routes.projects import recent_activity
 
 ORIGIN = {'Origin': 'http://localhost:5173'}
 TOKEN = 'ghp_' + 'x' * 36
@@ -383,3 +384,36 @@ def test_platform_variable_values_never_reach_the_model():
     text = _opening('why?', {'repo': 'o/r', 'clouds': [], 'hosting': {'current': site}})
     assert 'dummy-secret' not in text
     assert '"DATABASE_URL"' in text and '"API_KEY"' in text, 'names stay so the agent can still talk about them'
+
+
+def test_secrets_in_what_tools_return_are_redacted_and_each_call_is_logged(web, monkeypatch, fake_hosts):
+    leaked = 'sk' + '_live_' + 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6'
+    fake_hosts({**ROUTES, 'GET raw.githubusercontent.com/acme/shop/main/app.py': f'STRIPE_API_KEY = "{leaked}"\nprint("hi")'})
+    project_id = project(web)
+    fake = claude(monkeypatch, tool('read_repo_file', path='app.py'), says('It prints hi.'))
+    assert ask(web, project_id, 'what does this app do?') == {'reply': 'It prints hi.'}
+    content = fake.tool_results()[0]['content']
+    assert leaked not in content and '[redacted]' in content and 'print("hi")' in content
+    [row] = db.all("SELECT data FROM reports WHERE project_id = ? AND event = 'agent_read'", project_id)
+    assert '"tool": "read_repo_file"' in row['data'] and 'app.py' in row['data'] and 'print' not in row['data']
+    assert '"by": "admin"' in row['data'] and '"task": "command"' in row['data']
+    # The log row stays out of the agent's own context and the activity feed.
+    assert all(item['event'] != 'agent_read' for item in recent_activity(project_id))
+
+
+def test_api_answers_are_never_cached(web):
+    assert web.get('/api/accounts').headers['cache-control'] == 'no-store'
+    assert web.post('/api/profile/mcp-tokens', json={'name': 'x'}, headers=ORIGIN).headers['cache-control'] == 'no-store'
+
+
+def test_an_edited_activity_row_breaks_the_chain(web):
+    project_id = project(web)
+    for index in range(3):
+        db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', project_id, index, 'report', f'{{"n": {index}}}')
+    clean = web.get(f'/api/projects/{project_id}/activity/verify').json()
+    assert clean['ok'] is True and clean['rows'] == 3 and len(clean['head']) == 64
+    middle = db.all('SELECT id FROM reports WHERE project_id = ? ORDER BY id', project_id)[1]['id']
+    db.run('UPDATE reports SET data = ? WHERE id = ?', '{"n": 99}', middle)
+    broken = db.verify_chain(project_id)
+    assert broken['ok'] is False and broken['brokenAt'] == middle
+    assert web.get('/api/projects/nope/activity/verify').status_code == 404
