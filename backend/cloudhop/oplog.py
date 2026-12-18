@@ -20,18 +20,20 @@ KINDS = ('request_failed', 'slow_request', 'exception', 'provider_error', 'warni
 # The request being served, so a log line written deep inside it says which route it came from.
 current_route = contextvars.ContextVar('current_route', default=None)
 
-SECRET_NAME = r'[\w-]*(?:token|secret|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|authorization|cookie|session|credential|signature)[\w-]*'
+# Name parts are capped at 64 characters, and name=value matches start only at a word start: together they keep a
+# long unbroken word (a minified file, a long run of "token") linear instead of taking seconds.
+SECRET_NAME = r'[\w-]{0,64}(?:token|secret|password|passwd|pwd|api[_-]?key|private[_-]?key|access[_-]?key|authorization|cookie|session|credential|signature)[\w-]{0,64}'
 PATTERNS = [
     # PEM blocks: private keys, certificates.
     (re.compile(r'-----BEGIN [A-Z ]+-----[\s\S]*?(?:-----END [A-Z ]+-----|$)'), '[redacted key]'),
     # Bearer and Basic credentials, wherever they appear.
     (re.compile(r'\b(Bearer|Basic)\s+[\w\-.~+/=]{8,}', re.I), r'\1 [redacted]'),
     # name=value and "name": "value" where the name sounds secret.
-    (re.compile(rf'(["\']?{SECRET_NAME}["\']?\s*[:=]\s*)(["\']?)[^\s"\',;&}}]+\2', re.I), r'\1\2[redacted]\2'),
+    (re.compile(rf'(["\']?(?<![\w-]){SECRET_NAME}["\']?\s*[:=]\s*)(["\']?)[^\s"\',;&}}]+\2', re.I), r'\1\2[redacted]\2'),
     # Environment-style assignments: DATABASE_URL=..., API_KEY=...
     (re.compile(r'\b([A-Z][A-Z0-9_]{2,})=(?!\[redacted)\S+'), r'\1=[redacted]'),
-    # Passwords inside URLs: scheme://user:password@host
-    (re.compile(r'(\w+://[^\s/:@]+:)[^\s/@]+@'), r'\1[redacted]@'),
+    # Passwords inside URLs: scheme://user:password@host. Starts only at a word start, so long words stay linear.
+    (re.compile(r'((?<!\w)\w+://[^\s/:@]+:)[^\s/@]+@'), r'\1[redacted]@'),
     # Well-known token shapes.
     (re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[abprs]-[\w-]{10,}|sk-[\w-]{16,}|AKIA[0-9A-Z]{16}|AIza[\w-]{30,})'), '[redacted]'),
     # JSON web tokens.

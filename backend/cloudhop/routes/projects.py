@@ -448,7 +448,10 @@ def record_agent(project_id, session, task, llm, used):
     """What the agent opened for one request: tool names and arguments (paths, run ids), never the contents. With the
     approval rows this shows what the agent saw and who acted."""
     data = {'event': 'agent_read', 'by': session['user']['login'], 'task': task, 'model': llm['kind'] if llm else 'cloudhop', 'tools': used[:50]}
-    db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', project_id, now_ms(), 'agent_read', json.dumps(data))
+    # Only while the project exists: a request still waiting on the model when the project (or profile) is deleted
+    # must not write history back for it.
+    db.run('INSERT INTO reports (project_id, at, event, data) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)',
+           project_id, now_ms(), 'agent_read', json.dumps(data), project_id)
 
 
 # A plain command is only these words: an action, a cloud and a little filler ("please switch to gcp", "check aws

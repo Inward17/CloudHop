@@ -399,6 +399,16 @@ def test_secrets_in_what_tools_return_are_redacted_and_each_call_is_logged(web, 
     assert '"by": "admin"' in row['data'] and '"task": "command"' in row['data']
     # The log row stays out of the agent's own context and the activity feed.
     assert all(item['event'] != 'agent_read' for item in recent_activity(project_id))
+    # On the Logs page it counts as the agent's, not the pipeline's.
+    assert 'agent_read' in [entry['event'] for entry in web.get('/api/logs?source=agent').json()['entries']]
+    assert 'agent_read' not in [entry['event'] for entry in web.get('/api/logs?source=pipeline').json()['entries']]
+
+
+def test_agent_reads_are_not_recorded_for_a_deleted_project():
+    # A request still waiting on the model when its project is deleted must not write history back for it.
+    from cloudhop.routes.projects import record_agent
+    record_agent(987654, {'user': {'login': 'admin'}}, 'command', None, [{'tool': 'read_repo_file'}])
+    assert db.all('SELECT id FROM reports WHERE project_id = ?', 987654) == []
 
 
 def test_api_answers_are_never_cached(web):
