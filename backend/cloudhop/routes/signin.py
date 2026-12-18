@@ -31,7 +31,7 @@ def auth_github():
 @router.get('/api/auth/callback')
 async def auth_callback(request: Request):
     """Handles both sign-up/sign-in and confirming a GitHub App install."""
-    session = current_session(request)
+    session = current_session(request, env)
     check_state(request)
     token = await exchange_code(env, request.query_params.get('code'))
     pending_install = read_cookie(request, INSTALL_COOKIE)
@@ -58,7 +58,7 @@ async def auth_callback(request: Request):
         return redirect(f"{public_url}/#/accounts?install={'updated' if existing else 'added'}", cleared)
 
     profile = await github_as_user(token, '/user')
-    if not allowed_login(env, profile['login']):
+    if not allowed_login(env, profile['login'], profile.get('id')):
         return redirect(f'{public_url}/#/denied', cleared)
     user_id, is_new = upsert_github_user(profile)
     return redirect(f"{public_url}/#/{'?welcome' if is_new else ''}", [*cleared, create_session(env, user_id, request)])
