@@ -6,6 +6,12 @@ const redesign = (service, why) => ({ binding: { service, tier: 'redesign', why 
 const blocked = (service, why) => ({ binding: { service, tier: 'blocked', why } });
 const web = (framework) => ({ framework, kind: 'web' });
 const stat = (framework) => ({ framework, kind: 'static' });
+// A hosted backend the app calls over the network: it keeps working from any host once its variables move.
+const keep = (service, why) => ({ binding: { service, tier: 'auto', why } });
+const CONVEX = keep('Convex', 'Functions and data stay on Convex. A build that runs convex deploy needs CONVEX_DEPLOY_KEY as a secret on the new host');
+const SUPABASE = keep('Supabase', 'Keeps calling Supabase. Move its URL and anon key; the service_role key stays a server-only secret');
+const APPWRITE = keep('Appwrite', 'Keeps calling Appwrite. Add the new domain as a web platform in the Appwrite project');
+const POCKETBASE = keep('PocketBase', 'Keeps calling your PocketBase server, which runs on any host with a persistent disk');
 
 const NODE_DEPS = {
   next: web('Next.js'), nuxt: web('Nuxt'), express: web('Express'), fastify: web('Fastify'),
@@ -36,6 +42,9 @@ const NODE_DEPS = {
   '@azure/storage-blob': code('Blob Storage SDK', 'Swap client'),
   '@azure/service-bus': code('Service Bus', 'Replace with target queue service'),
   '@azure/cosmos': redesign('Cosmos DB', 'No equal API elsewhere; data model must change'),
+  convex: CONVEX, '@supabase/supabase-js': SUPABASE, '@supabase/ssr': SUPABASE, appwrite: APPWRITE, 'node-appwrite': APPWRITE, pocketbase: POCKETBASE,
+  firebase: keep('Firebase client', 'Keeps calling Firebase. Add the new domain to Authentication, Authorized domains'),
+  '@nhost/nhost-js': keep('Nhost', 'Keeps calling Nhost. Add the new domain to its allowed redirect URLs'),
 };
 
 const PYTHON_DEPS = {
@@ -53,6 +62,7 @@ const PYTHON_DEPS = {
   'firebase-admin': redesign('Firebase', 'Auth and Firestore have no direct equal elsewhere'),
   'azure-storage-blob': code('Blob Storage SDK', 'Swap client'),
   'azure-cosmos': redesign('Cosmos DB', 'No equal API elsewhere; data model must change'),
+  convex: CONVEX, supabase: SUPABASE, appwrite: APPWRITE, pocketbase: POCKETBASE,
 };
 
 const COMPOSE_IMAGES = {
@@ -75,6 +85,7 @@ export const MANIFESTS = new Set([
 const SKIP = /(^|\/)(node_modules|vendor|dist|build|examples?|samples?|tests?|__tests__|fixtures|docs|\.github|\.cloudhop)\//;
 export const MAX_FILES = 40; // Workers free plan allows 50 subrequests per request.
 const MAX_BYTES = 200_000;
+const SCHEMES = { 'postgres://': 'postgres', 'postgresql://': 'postgres', 'mysql://': 'mysql', 'mongodb://': 'mongodb', 'redis://': 'redis', 'rediss://': 'redis', 'mongodb+srv://': 'mongodb' };
 
 // Picks the manifest files worth reading, shallowest first, within the subrequest budget.
 export function selectManifests(entries) {
@@ -88,9 +99,13 @@ const baseName = (path) => path.slice(path.lastIndexOf('/') + 1);
 const dirName = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.');
 
 function lineOf(text, needle) {
-  const index = text.split('\n').findIndex((line) => line.includes(needle));
+  const wanted = needle.toLowerCase();
+  const index = text.split('\n').findIndex((line) => line.toLowerCase().includes(wanted));
   return index === -1 ? null : index + 1;
 }
+
+// A package.json section, or {} when it is missing or not an object (repo content is untrusted).
+const table = (obj, key) => (obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key]) ? obj[key] : {});
 
 // Every finding keeps file and line so the user can check why it was detected.
 export function analyzeFiles(files) {
@@ -112,8 +127,8 @@ export function analyzeFiles(files) {
     datastores.get(kind).evidence.push(evidence);
   };
 
-  const applyDep = (signal, dep, file, text, service, productionDep) => {
-    const evidence = { file, line: lineOf(text, dep), detail: dep };
+  const applyDep = (signal, dep, file, text, service, productionDep, line = null) => {
+    const evidence = { file, line: line || lineOf(text, dep), detail: dep };
     if (signal.framework && (!service.kind || signal.kind === 'web')) {
       service.framework = signal.framework;
       service.kind = signal.kind;
@@ -139,48 +154,56 @@ export function analyzeFiles(files) {
         unknowns.push(`Could not parse ${path}`);
         continue;
       }
-      const prod = Object.keys(pkg.dependencies ?? {});
-      const dev = Object.keys(pkg.devDependencies ?? {});
-      const hasStart = Boolean(pkg.scripts?.start);
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) pkg = {};
+      const prod = Object.keys(table(pkg, 'dependencies'));
+      const dev = Object.keys(table(pkg, 'devDependencies'));
+      const hasStart = Boolean(table(pkg, 'scripts').start);
       const isApp = hasStart || [...prod, ...dev].some((dep) => NODE_DEPS[dep]?.framework);
       if (!isApp) continue; // Workspace root or shared library, not something that runs.
       const service = serviceAt(dir);
       service.runtime = 'node';
       service.hasStart = hasStart;
-      for (const dep of prod) if (NODE_DEPS[dep]) applyDep(NODE_DEPS[dep], dep, path, text, service, true);
-      for (const dep of dev) if (NODE_DEPS[dep]) applyDep(NODE_DEPS[dep], dep, path, text, service, false);
+      for (const dep of prod) if (Object.hasOwn(NODE_DEPS, dep)) applyDep(NODE_DEPS[dep], dep, path, text, service, true);
+      for (const dep of dev) if (Object.hasOwn(NODE_DEPS, dep)) applyDep(NODE_DEPS[dep], dep, path, text, service, false);
     } else if (name === 'requirements.txt' || name === 'pyproject.toml') {
+      // Kept with its line: the file may spell it psycopg2_binary, so searching for the key would miss it.
       const deps = text.split('\n')
-        .map((line) => line.match(/^\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)/)?.[1]?.toLowerCase())
-        .filter((dep) => dep && Object.hasOwn(PYTHON_DEPS, dep));
+        .map((line, index) => [line.match(/^\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)/)?.[1]?.toLowerCase().replace(/[-_.]+/g, '-'), index + 1])
+        .filter(([dep]) => dep && Object.hasOwn(PYTHON_DEPS, dep));
       // A pyproject without a framework is usually a workspace root or library, not something that runs.
-      const isApp = name === 'requirements.txt' || services.has(dir) || deps.some((dep) => PYTHON_DEPS[dep].framework);
+      const isApp = name === 'requirements.txt' || services.has(dir) || deps.some(([dep]) => PYTHON_DEPS[dep].framework);
       if (!isApp) continue;
       const service = serviceAt(dir);
       service.runtime = 'python';
-      for (const dep of deps) applyDep(PYTHON_DEPS[dep], dep, path, text, service, true);
+      for (const [dep, line] of deps) applyDep(PYTHON_DEPS[dep], dep, path, text, service, true, line);
     } else if (name === 'Dockerfile') {
       const service = serviceAt(dir);
       service.hasDockerfile = true;
       service.runtime ??= 'container';
-      const port = text.match(/^\s*EXPOSE\s+(\d+)/im)?.[1];
-      if (port) service.port = Number(port);
+      // The first TCP port of the first EXPOSE that has one; UDP ports and comments are skipped.
+      for (const [, ports] of text.matchAll(/^[ \t]*EXPOSE[ \t]+([^\r\n]+)/gim)) {
+        const tcp = ports.split('#')[0].split(/\s+/).find((token) => /^\d+(?:\/tcp)?$/i.test(token));
+        if (tcp) {
+          service.port = Number(tcp.split('/')[0]);
+          break;
+        }
+      }
     } else if (name === 'Procfile') {
       if (/^worker:/m.test(text)) workers.push({ path: dir, evidence: { file: path, line: lineOf(text, 'worker:'), detail: 'worker' } });
     } else if (COMPOSE_FILES.has(name)) {
       text.split('\n').forEach((line, index) => {
-        const image = line.match(/^\s*image:\s*["']?(?:[\w.-]+\/)*([\w.-]+)/)?.[1]?.toLowerCase();
-        if (image && COMPOSE_IMAGES[image]) addDatastore(COMPOSE_IMAGES[image], { file: path, line: index + 1, detail: `image ${image}` });
+        const image = line.match(/^\s*image:\s*["']?(?:[\w.-]+(?::\d+)?\/)*([\w.-]+)/)?.[1]?.toLowerCase();
+        if (image && Object.hasOwn(COMPOSE_IMAGES, image)) addDatastore(COMPOSE_IMAGES[image], { file: path, line: index + 1, detail: `image ${image}` });
       });
     } else if (ENV_FILES.has(name)) {
       text.split('\n').forEach((line, index) => {
-        const match = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*["']?(\w+:\/\/)?/);
+        const match = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*["']?([A-Za-z][A-Za-z0-9+.-]*:\/\/)?/);
         if (!match) return;
         envVars.add(match[1]); // Name only: values stay out of the map.
-        const scheme = { 'postgres://': 'postgres', 'postgresql://': 'postgres', 'mysql://': 'mysql', 'mongodb://': 'mongodb', 'redis://': 'redis' }[match[2]];
+        const scheme = SCHEMES[match[2]];
         if (scheme) addDatastore(scheme, { file: path, line: index + 1, detail: match[1] });
       });
-    } else if (OTHER_RUNTIMES[name]) {
+    } else if (Object.hasOwn(OTHER_RUNTIMES, name)) {
       const service = serviceAt(dir);
       if (!service.runtime || service.runtime === 'container') service.runtime = OTHER_RUNTIMES[name];
     }

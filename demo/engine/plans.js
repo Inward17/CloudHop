@@ -10,7 +10,8 @@ const REQUEST_SECONDS = 0.2;
 
 const hourly = (rate, count = 1) => rate * HOURS * count;
 const fargate = (vcpu, gb) => hourly(0.04048 * vcpu + 0.004445 * gb);
-const EGRESS = { aws: 0.09, gcp: 0.12 };
+// DigitalOcean and Hetzner include traffic far beyond a small app's (1 TB and 20 TB a month).
+const EGRESS = { aws: 0.09, gcp: 0.12, digitalocean: 0, hetzner: 0 };
 
 const has = (map, ...kinds) => map.datastores.some((store) => kinds.includes(store.kind));
 
@@ -53,6 +54,16 @@ const BLUEPRINTS = [
     id: 'gcp-vm', cloud: 'gcp', tier: 'cheapest', reliability: 1, name: 'GCP: single VM with Compose',
     note: 'All services and data on one machine. You own backups. Downtime if it fails.',
     build: () => [line('e2-small', hourly(0.0168)), line('Disk 20 GB', 2), line('Public IP', hourly(0.005))],
+  },
+  {
+    id: 'digitalocean-vm', cloud: 'digitalocean', tier: 'cheapest', reliability: 1, name: 'DigitalOcean: single droplet with Compose',
+    note: 'All services and data on one machine. You own backups. Downtime if it fails.',
+    build: () => [line('Droplet s-1vcpu-1gb, 25 GB disk', 6)],
+  },
+  {
+    id: 'hetzner-vm', cloud: 'hetzner', tier: 'cheapest', reliability: 1, name: 'Hetzner: single server with Compose',
+    note: 'All services and data on one machine. You own backups. Downtime if it fails.',
+    build: () => [line('Cheapest x86 server, IPv4', 5)],
   },
   {
     id: 'gcp-balanced', cloud: 'gcp', tier: 'balanced', reliability: 2, name: 'GCP: Cloud Run with managed data',
@@ -107,6 +118,8 @@ export function simulateCredits(monthly, credits, today, horizon = 120) {
   return { total, coveredMonths, outOfPocket12, wasted };
 }
 
+const DEPLOYABLE = new Set(['aws-vm', 'gcp-vm', 'digitalocean-vm', 'hetzner-vm']);
+
 export function rankPlans(map, { requestsPerDay = 1000, credits = [], today = Date.now() } = {}) {
   const webCount = map.services.filter((service) => service.kind === 'web').length;
   const staticOnly = map.services.length > 0 && webCount === 0 && map.datastores.length === 0;
@@ -122,7 +135,7 @@ export function rankPlans(map, { requestsPerDay = 1000, credits = [], today = Da
     const monthly = lines.reduce((sum, item) => sum + item.amount, 0);
     const credit = simulateCredits(monthly, credits.filter((item) => item.cloud === blueprint.cloud), today);
     return {
-      deployable: blueprint.id === 'aws-vm' || blueprint.id === 'gcp-vm',
+      deployable: DEPLOYABLE.has(blueprint.id),
       id: blueprint.id, cloud: blueprint.cloud, tier: blueprint.tier, name: blueprint.name, note: blueprint.note, reliability: blueprint.reliability,
       lines, monthly, low: monthly * 0.8, high: monthly * 1.5, credit,
     };
