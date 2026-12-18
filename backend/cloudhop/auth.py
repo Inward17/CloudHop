@@ -7,7 +7,7 @@ holds a secret that scripts can read. No passwords are stored.
 import hmac
 import time
 import uuid
-from collections import deque
+from collections import defaultdict, deque
 from urllib.parse import urlencode, urlsplit
 
 from fastapi.responses import JSONResponse, Response
@@ -103,10 +103,12 @@ def check_origin(request, env):
         raise AuthError(403, 'Request did not come from the Cloudhop site')
 
 
-# ponytail: per-process and global, not per address. Ten wrong tokens in 15 minutes pause admin sign-in for everyone,
-# which is fine for a local-only feature.
-_admin_failures = deque()
+# Wrong admin tokens per client address in the last 15 minutes. Per address, so one guesser cannot lock everyone else
+# out. The address is the direct peer: uvicorn only trusts X-Forwarded-For from 127.0.0.1, so it cannot be spoofed.
+# ponytail: per process, in memory; a restart clears it. Fine for a sign-in that only exists on local http servers.
+_admin_failures = defaultdict(deque)
 ADMIN_FAILURE_LIMIT = 10
+ADMIN_FAILURE_SECONDS = 900
 
 
 def admin_enabled(env):
@@ -119,9 +121,14 @@ async def admin_login(request, env):
     if not admin_enabled(env):
         raise AuthError(404, 'Admin token sign-in is turned off')
     now = time.monotonic()
-    while _admin_failures and now - _admin_failures[0] > 900:
-        _admin_failures.popleft()
-    if len(_admin_failures) >= ADMIN_FAILURE_LIMIT:
+    if len(_admin_failures) > 10_000:  # Drop addresses with no recent failures, so the table cannot grow without end.
+        for stale in [address for address, times in _admin_failures.items() if not times or now - times[-1] > ADMIN_FAILURE_SECONDS]:
+            del _admin_failures[stale]
+    address = request.client.host if request.client else 'unknown'
+    failures = _admin_failures[address]
+    while failures and now - failures[0] > ADMIN_FAILURE_SECONDS:
+        failures.popleft()
+    if len(failures) >= ADMIN_FAILURE_LIMIT:
         raise AuthError(429, 'Too many wrong tokens. Try again in 15 minutes.')
     try:
         body = await request.json()
@@ -129,7 +136,7 @@ async def admin_login(request, env):
         body = {}
     token = body.get('token') if isinstance(body, dict) else None
     if not isinstance(token, str) or not hmac.compare_digest(sha256(token), sha256(env['ADMIN_TOKEN'])):
-        _admin_failures.append(now)
+        failures.append(now)
         raise AuthError(401, 'Wrong admin token')
     now = now_ms()
     db.run("""INSERT INTO users (id, github_id, login, name, created_at, last_login_at) VALUES (?, NULL, 'admin', 'Local admin', ?, ?)

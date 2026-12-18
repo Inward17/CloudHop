@@ -74,6 +74,9 @@ def test_admin_sign_in_is_off_on_https_and_pauses_after_many_wrong_tokens(client
     for _ in range(auth.ADMIN_FAILURE_LIMIT):
         assert client.post('/api/auth/login', json={'token': 'wrong'}, headers=ORIGIN).status_code == 401
     assert client.post('/api/auth/login', json={'token': 'test-admin-token'}, headers=ORIGIN).status_code == 429
+    # Only that address is paused: someone else still signs in.
+    other = TestClient(app, base_url='http://localhost:5173', client=('10.0.0.2', 50000))
+    assert other.post('/api/auth/login', json={'token': 'test-admin-token'}, headers=ORIGIN).status_code == 200
 
 
 def test_large_bodies_are_refused_before_they_are_read(client):
