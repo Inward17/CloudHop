@@ -214,8 +214,9 @@ function showToast(message, kind = 'error') {
   const error = kind === 'error';
   toast.setAttribute('role', error ? 'alert' : 'status');
   toast.className = `toast ${kind}`;
-  toast.replaceChildren(text('span', message ?? ''),
-    error ? el('button', { type: 'button', className: 'toast-close', ariaLabel: 'Dismiss', onclick: () => { toast.hidden = true; } }, icon('x', 14)) : null);
+  // Native replaceChildren turns null into a "null" text node, so the button is added only for errors.
+  toast.replaceChildren(text('span', message ?? ''));
+  if (error) toast.append(el('button', { type: 'button', className: 'toast-close', ariaLabel: 'Dismiss', onclick: () => { toast.hidden = true; } }, icon('x', 14)));
   toast.hidden = !message;
   if (message && !error) toastTimer = setTimeout(() => { toast.hidden = true; }, 7000);
 }
