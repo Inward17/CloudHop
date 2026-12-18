@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 import anthropic
 import httpx
 
-from . import mcp_client, net
+from . import mcp_client, net, oplog
 from .errors import RepoError
 from .intent import proposal_for
 
@@ -190,11 +190,13 @@ def _take_quota(user_id):
 class Tools:
     """Read-only look at one project. Every call is tied to this project, the model cannot name another."""
 
-    def __init__(self, access, activity, repo, mcp=()):
+    def __init__(self, access, activity, repo, mcp=(), used=None):
         self.access = access
         self.activity = activity
         self.repo = repo
         self.opened = None
+        # Every tool call of this request (name and arguments, never what came back), for the project's activity log.
+        self.used = [] if used is None else used
         # Read-only tools from the user's own MCP servers, by the name the model sees.
         self.mcp = {tool['name']: tool for tool in mcp}
 
@@ -237,17 +239,17 @@ class Tools:
         return await getattr(self, name)(**tool_input)
 
 
-async def respond(task, project, access, activity, user_id, can_propose=True, llm=None, mcp=()):
+async def respond(task, project, access, activity, user_id, can_propose=True, llm=None, mcp=(), used=None):
     """Runs the model over one request. Returns {reply} or a proposal built by proposal_for.
     llm is the user's own {kind, key, model}; their requests bill to them, so Cloudhop's hourly limit does not apply."""
     if llm and llm['kind'] in COMPATIBLE:
-        return await _converse_compatible(llm, task, project, access, activity, can_propose, mcp)
+        return await _converse_compatible(llm, task, project, access, activity, can_propose, mcp, used)
     api_key = llm['key'] if llm else None
     if not api_key:
         _take_quota(user_id)
     model = client(api_key)
     try:
-        return await _converse(model, task, project, access, activity, can_propose, bool(api_key), mcp)
+        return await _converse(model, task, project, access, activity, can_propose, bool(api_key), mcp, used)
     finally:
         if api_key:
             await model.close()
@@ -269,9 +271,9 @@ def _opening(task, project):
     return f'<project>{json.dumps(facts)}</project>\n\n{task}'
 
 
-async def _converse_compatible(llm, task, project, access, activity, can_propose, mcp=()):
+async def _converse_compatible(llm, task, project, access, activity, can_propose, mcp=(), used=None):
     spec = COMPATIBLE[llm['kind']]
-    tools = Tools(access, activity, project['repo'], mcp)
+    tools = Tools(access, activity, project['repo'], mcp, used)
     functions = [{'type': 'function', 'function': {'name': tool['name'], 'description': tool['description'], 'parameters': {key: value for key, value in tool['input_schema'].items() if key != 'additionalProperties'}}}
                  for tool in tools.specs(can_propose)]
     messages = [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': _opening(task, project)}]
@@ -317,8 +319,8 @@ def _proposal(arguments, project):
     return proposal_for(PHRASES[arguments['action']].format(arguments['cloud']), project)
 
 
-async def _converse(model, task, project, access, activity, can_propose, own_key, mcp=()):
-    tools = Tools(access, activity, project['repo'], mcp)
+async def _converse(model, task, project, access, activity, can_propose, own_key, mcp=(), used=None):
+    tools = Tools(access, activity, project['repo'], mcp, used)
     messages = [{'role': 'user', 'content': _opening(task, project)}]
     for _turn in range(MAX_TURNS):
         try:
@@ -355,7 +357,15 @@ async def _result(tools, block):
 
 
 async def _run_tool(tools, name, arguments):
-    """Returns (text, failed). Models without strict schemas can send anything, so names and arguments are checked here."""
+    """Returns (text, failed). Everything a tool returns goes to the model provider, so secrets in it (a key committed
+    to a file, a token echoed in a CI log) are redacted first, and the call is recorded for the activity log."""
+    text, failed = await _call_tool(tools, name, arguments)
+    tools.used.append({'tool': str(name)[:80], 'args': oplog.redact(json.dumps(arguments, default=str), limit=300), **({'failed': True} if failed else {})})
+    return oplog.redact(text, limit=None), failed
+
+
+async def _call_tool(tools, name, arguments):
+    """Models without strict schemas can send anything, so names and arguments are checked here."""
     if name in tools.mcp:
         outside = tools.mcp[name]
         if not mcp_client.arguments_ok(arguments, outside['schema']):

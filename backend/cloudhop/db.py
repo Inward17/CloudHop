@@ -4,6 +4,8 @@ ponytail: one SQLite file and one connection behind one lock. FastAPI runs plain
 threads, so every use takes the lock; a batch holds it for its whole transaction. Enough for one server;
 move to Postgres when Cloudhop runs on more than one machine.
 """
+import hashlib
+from itertools import pairwise
 import os
 import sqlite3
 import threading
@@ -27,6 +29,7 @@ CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, projec
 CREATE TABLE IF NOT EXISTS checks (project_id TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL, status INTEGER, ms INTEGER);
 CREATE INDEX IF NOT EXISTS checks_by_project ON checks (project_id, at);
 CREATE INDEX IF NOT EXISTS reports_by_project ON reports (project_id, at);
+CREATE INDEX IF NOT EXISTS reports_chain_order ON reports (project_id, id);
 CREATE TABLE IF NOT EXISTS project_secrets (project_id TEXT NOT NULL, name TEXT NOT NULL, value_enc TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (project_id, name));
 CREATE TABLE IF NOT EXISTS moves (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, plan TEXT NOT NULL, state TEXT NOT NULL DEFAULT '{}');
 -- Home and Projects read each project's newest move.
@@ -49,7 +52,20 @@ CREATE INDEX IF NOT EXISTS ops_log_by_kind ON ops_log (kind, id);
 COLUMNS = {'projects': [('kind', "TEXT NOT NULL DEFAULT 'cloud'"), ('hosting', "TEXT NOT NULL DEFAULT '{}'"), ('health_path', "TEXT NOT NULL DEFAULT '/'"),
                          # Clouds still billed for this project, as JSON: a list, or null when unknown. NULL (never set) is
                          # worked out once from the reports; see main.billed_servers.
-                         ('servers', 'TEXT')]}
+                         ('servers', 'TEXT')],
+           # Hash of this row and the project's previous row, so an edited or removed row shows. See verify_chain.
+           'reports': [('chain', 'TEXT')]}
+# Runs after every insert into reports, whoever writes it.
+CHAIN_TRIGGER = """CREATE TRIGGER IF NOT EXISTS reports_chain AFTER INSERT ON reports BEGIN
+  UPDATE reports SET chain = chain_hash((SELECT chain FROM reports WHERE project_id = NEW.project_id AND id < NEW.id ORDER BY id DESC LIMIT 1),
+                                        NEW.id, NEW.project_id, NEW.at, NEW.event, NEW.data) WHERE id = NEW.id;
+END;"""
+
+
+def chain_hash(previous, row_id, project_id, at, event, data):
+    # ponytail: a plain hash, so someone with write access to the database can rebuild the whole chain. The head that
+    # verify_chain returns, saved outside Cloudhop, catches that; an HMAC keyed outside the database would too.
+    return hashlib.sha256('\n'.join(map(str, (previous or '', row_id, project_id, at, event, data))).encode()).hexdigest()
 
 _conn = None
 _lock = threading.RLock()
@@ -63,6 +79,7 @@ def connect(path=None):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     _conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
     _conn.row_factory = lambda cursor, row: {column[0]: row[index] for index, column in enumerate(cursor.description)}
+    _conn.create_function('chain_hash', 6, chain_hash, deterministic=True)
     _conn.execute('PRAGMA journal_mode=WAL')
     _conn.executescript(SCHEMA)
     for table, columns in COLUMNS.items():
@@ -70,7 +87,19 @@ def connect(path=None):
         for column, spec in columns:
             if column not in have:
                 _conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {spec}')
+    _conn.execute(CHAIN_TRIGGER)
     return _conn
+
+
+def verify_chain(project_id):
+    """Recomputes a project's activity chain. Rows from before the chain existed are skipped, and the oldest kept row is
+    trusted as the start, since older rows are pruned. head is the newest hash: saved elsewhere, it also catches rows
+    removed from the end or a chain rebuilt from scratch."""
+    rows = all('SELECT id, project_id, at, event, data, chain FROM reports WHERE project_id = ? AND chain IS NOT NULL ORDER BY id', project_id)
+    for previous, row in pairwise(rows):
+        if row['chain'] != chain_hash(previous['chain'], row['id'], row['project_id'], row['at'], row['event'], row['data']):
+            return {'ok': False, 'rows': len(rows), 'brokenAt': row['id'], 'head': rows[-1]['chain']}
+    return {'ok': True, 'rows': len(rows), 'head': rows[-1]['chain'] if rows else None}
 
 
 def conn():

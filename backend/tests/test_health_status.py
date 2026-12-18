@@ -162,6 +162,17 @@ def test_redaction_removes_secrets_tokens_and_env_values(monkeypatch):
         'GET /api/projects/550e8400-e29b-41d4-a716-446655440000/status answered 502'
 
 
+def test_redaction_stays_fast_on_long_unbroken_words():
+    # Agent tool results (a minified file, a generated fixture) go through redact() whole, on the event loop. These
+    # took 2-5 seconds each when patterns could start a match at every position of a long word.
+    import time
+    for text in ('a' * 30000, 'token' * 6000, '"' + 'token' * 6000 + '"', 'x://' + 'b' * 30000, 'ab1-' * 7500):
+        started = time.perf_counter()
+        oplog.redact(text, limit=None)
+        assert time.perf_counter() - started < 0.5, text[:12]
+    assert oplog.redact('a' * 30000 + ' db_password=p1', limit=None).endswith('db_password=[redacted]')
+
+
 def test_operator_log_is_redacted_when_stored_and_shown(client):
     sign_in(client)
     secret = 'ghp_' + 'B' * 36
