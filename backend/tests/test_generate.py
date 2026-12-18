@@ -269,6 +269,9 @@ def test_sign_up_is_open_unless_an_allowlist_is_set_and_app_install_needs_github
     assert allowed_login({}, 'anyone')
     assert allowed_login({'ALLOWED_GITHUB_USERS': 'Alice, bob'}, 'alice')
     assert not allowed_login({'ALLOWED_GITHUB_USERS': 'Alice, bob'}, 'mallory')
+    # Numeric ids: a renamed or deleted login can be claimed by someone else, an id cannot.
+    assert allowed_login({'ALLOWED_GITHUB_USERS': '4242, bob'}, 'alice-renamed', 4242)
+    assert not allowed_login({'ALLOWED_GITHUB_USERS': '4242'}, 'alice', 999)
     assert login_methods(github) == {'github': True, 'adminToken': False, 'githubApp': False, 'openSignup': True}
     assert login_methods({**github, 'ALLOWED_GITHUB_USERS': 'a'})['openSignup'] is False
     assert login_methods({'GITHUB_APP_ID': '1', 'GITHUB_APP_SLUG': 's', 'GITHUB_APP_PRIVATE_KEY': 'k'})['githubApp'] is False

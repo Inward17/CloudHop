@@ -247,7 +247,7 @@ async def check_site(project):
 
 def signed_in(request: Request):
     """Everything behind this needs a session, only ever touches that user's rows, and refuses cross-site writes."""
-    session = current_session(request)
+    session = current_session(request, env)
     if not session:
         raise RepoError(401, 'Sign in required')
     check_origin(request, env)
