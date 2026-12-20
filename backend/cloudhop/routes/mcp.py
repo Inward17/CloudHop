@@ -7,7 +7,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from .. import agent, db, mcp_server
-from ..auth import _origin as auth_origin
+from ..auth import _origin as auth_origin, user_allowed
 from ..errors import RepoError
 from .. import hosting
 from ..intent import proposal_for
@@ -124,7 +124,7 @@ async def mcp_endpoint(request: Request):
     token = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
     row = db.one('SELECT * FROM mcp_tokens WHERE token_hash = ?', sha256(token)) if token.startswith(MCP_TOKEN_PREFIX) else None
     user = db.one('SELECT * FROM users WHERE id = ?', row['user_id']) if row else None
-    if not user:
+    if not user or not user_allowed(env, user):
         return JSONResponse({'error': 'Unauthorized. Create an MCP token in Cloudhop, under Profile.'}, status_code=401,
                             headers={'WWW-Authenticate': 'Bearer realm="cloudhop"'})
     db.run('UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?', now_ms(), row['id'])

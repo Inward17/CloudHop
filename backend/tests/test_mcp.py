@@ -189,3 +189,19 @@ def test_no_new_plan_hides_a_move_that_still_needs_the_user(client, fake_hosts):
         assert [row['id'] for row in db.all('SELECT id FROM moves')] == ['m1'], 'the unfinished move stays the newest'
     db.run("UPDATE moves SET status = 'done'")
     assert call(client, token, 'plan_move', project_id=project, to='vercel', account_id=vercel)['structuredContent']['status'] == 'planned'
+
+
+def test_local_admin_sessions_and_tokens_stop_once_the_server_is_on_https(client, monkeypatch):
+    # Admin token sign-in is for local http only. Sessions and MCP tokens made for the local admin before the server
+    # moved to https must stop working too, not only new sign-ins.
+    from cloudhop import web
+    sign_in(client)
+    token = new_token(client)['token']
+    session = client.cookies.get(auth.SESSION_COOKIE)
+    assert client.get('/api/profile').status_code == 200
+    assert rpc(client, token, 'tools/list').status_code == 200
+    monkeypatch.setitem(web.env, 'PUBLIC_URL', 'https://cloudhop.example')
+    client.cookies.set(auth.SESSION_COOKIE, session)  # rpc() clears cookies; the browser would still send this one.
+    assert client.get('/api/profile').status_code == 401
+    assert client.get('/api/auth/me').status_code == 401
+    assert rpc(client, token, 'tools/list', headers={'Origin': 'https://cloudhop.example'}).status_code == 401

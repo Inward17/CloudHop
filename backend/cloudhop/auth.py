@@ -70,14 +70,20 @@ def create_session(env, user_id, request):
     return cookie(env, SESSION_COOKIE, session_id, SESSION_SECONDS)
 
 
-def current_session(request):
+def current_session(request, env):
     """The signed-in user row plus the current session's hash, or None."""
     session_id = read_cookie(request, SESSION_COOKIE)
     if not session_id:
         return None
     digest = sha256(session_id)
     user = db.one('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = ? AND s.expires_at > ?', digest, now_ms())
-    return {'user': user, 'sessionHash': digest} if user else None
+    return {'user': user, 'sessionHash': digest} if user and user_allowed(env, user) else None
+
+
+def user_allowed(env, user):
+    """The local admin exists only while admin token sign-in is on. Once the server is on https (or the token is removed),
+    sessions and MCP tokens made for it earlier stop working too, not just new sign-ins."""
+    return user['id'] != LOCAL_ADMIN or admin_enabled(env)
 
 
 def end_session(env, request):
@@ -179,11 +185,14 @@ async def github_as_user(token, path):
     return response.json()
 
 
-def allowed_login(env, login):
+def allowed_login(env, login, github_id=None):
+    """ALLOWED_GITHUB_USERS lists numeric GitHub user ids (safer: a renamed or deleted login can be claimed by someone
+    else) or logins."""
     allowed = env.get('ALLOWED_GITHUB_USERS')
     if not allowed:
         return True
-    return login.lower() in [name.strip().lower() for name in allowed.split(',')]
+    names = [name.strip().lower() for name in allowed.split(',') if name.strip()]
+    return login.lower() in names or (github_id is not None and str(github_id) in names)
 
 
 def is_operator(env, user):

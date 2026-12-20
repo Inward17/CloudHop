@@ -88,7 +88,7 @@ Add `--org NAME` to create it under an organization. The app is private to its o
 Then set `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` as environment variables on the server, or in `backend/.env` locally. The private key works as GitHub downloads it; in `.env`, put it on one line in quotes with `
 ` for each line break.
 
-`ALLOWED_GITHUB_USERS` is optional. Leave it unset for open sign-up, or set a comma-separated list of GitHub logins to allow only those people. Once GitHub sign-in works, delete `ADMIN_TOKEN`.
+`ALLOWED_GITHUB_USERS` is optional. Leave it unset for open sign-up, or set a comma-separated list of GitHub user ids or logins to allow only those people. Ids are safer: a login that is renamed or deleted can be taken by someone else. Find an id at `https://api.github.com/users/<login>`. Once GitHub sign-in works, delete `ADMIN_TOKEN`.
 
 When someone installs the app, GitHub's redirect names an installation id that anyone could forge. Cloudhop sends them through a GitHub sign-in and only saves the installation if their GitHub account can see it. It also saves which repos that person can reach through the installation, and that account only works for those repos, so an org-wide install does not open repos the person cannot use. Reconnect the app after getting access to more repos. Installs saved before this existed show "Reconnect needed" in Accounts, with a Reconnect button that runs the same GitHub confirmation.
 
