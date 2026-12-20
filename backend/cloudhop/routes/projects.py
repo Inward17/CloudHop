@@ -44,7 +44,7 @@ async def receive_report(request: Request):
     if body['event'] not in STATE_EVENTS:
         # Each 20 KB row lives REPORT_DAYS: a leaked report token must not fill the database. A pipeline sends a few
         # reports per run, so this cap is far above real use. State reports are limited by approved runs instead.
-        if db.one('SELECT COUNT(*) AS n FROM reports WHERE project_id = ? AND at > ?', row['id'], now_ms() - HOUR)['n'] >= REPORTS_PER_HOUR:
+        if db.one("SELECT COUNT(*) AS n FROM reports WHERE project_id = ? AND at > ? AND event != 'agent_read'", row['id'], now_ms() - HOUR)['n'] >= REPORTS_PER_HOUR:
             raise RepoError(429, 'Too many reports for this project in the last hour')
         writes = [('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw))]
         if body['event'] == 'report' and isinstance(body.get('requestId'), str) and body['requestId']:
@@ -133,7 +133,7 @@ def home(session=Session):
     user_id = session['user']['id']
     mine = 'SELECT id FROM projects WHERE user_id = ?'
     projects = db.all('SELECT * FROM projects WHERE user_id = ? ORDER BY created_at DESC', user_id)
-    events = db.all("SELECT r.at, r.event, r.data, p.id AS project_id, p.repo FROM reports r JOIN projects p ON p.id = r.project_id WHERE p.user_id = ? AND r.event != 'move_step' ORDER BY r.at DESC, r.id DESC LIMIT 15", user_id)
+    events = db.all("SELECT r.at, r.event, r.data, p.id AS project_id, p.repo FROM reports r JOIN projects p ON p.id = r.project_id WHERE p.user_id = ? AND r.event NOT IN ('move_step', 'agent_read') ORDER BY r.at DESC, r.id DESC LIMIT 15", user_id)
     costs = db.all(f"SELECT project_id, at, data FROM reports WHERE id IN (SELECT MAX(id) FROM reports WHERE event = 'report' AND project_id IN ({mine}) GROUP BY project_id)", user_id)
     uptime = db.all(f'SELECT project_id, AVG(ok) * 100 AS uptime, AVG(CASE WHEN ok = 1 THEN ms END) AS ms FROM checks WHERE at > ? AND project_id IN ({mine}) GROUP BY project_id', now_ms() - DAY, user_id)
     cost_by = {row['project_id']: {**json.loads(row['data']), 'at': row['at']} for row in costs}
@@ -257,7 +257,7 @@ def regenerate_report_token(project_id: str, session=Session):
 async def project_status(project_id: str, session=Session):
     row = get_row('projects', project_id, session['user']['id'])
     checks = db.all('SELECT at, ok, status, ms FROM checks WHERE project_id = ? AND at > ? ORDER BY at', project_id, now_ms() - DAY)
-    reports = db.all("SELECT at, event, data FROM reports WHERE project_id = ? AND event != 'move_step' ORDER BY at DESC, id DESC LIMIT 20", project_id)
+    reports = db.all("SELECT at, event, data FROM reports WHERE project_id = ? AND event NOT IN ('move_step', 'agent_read') ORDER BY at DESC, id DESC LIMIT 20", project_id)
     events = [{**json.loads(report['data']), 'at': report['at'], 'event': report['event']} for report in reports]
     runs, runs_error = [], None
     if row['pr_url']:
@@ -433,11 +433,25 @@ async def command(project_id: str, request: Request, session=Session):
         return ruled
     try:
         mcp, _notes = await user_mcp_tools(session['user']['id'])
-        return await agent.respond(text, project, lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], llm=llm, mcp=mcp)
+        used = []
+        try:
+            return await agent.respond(text, project, lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], llm=llm, mcp=mcp, used=used)
+        finally:
+            record_agent(project_id, session, 'command', llm, used)
     except agent.KeyRejected as error:
         return {'reply': str(error)}
     except agent.AgentError:
         return ruled
+
+
+def record_agent(project_id, session, task, llm, used):
+    """What the agent opened for one request: tool names and arguments (paths, run ids), never the contents. With the
+    approval rows this shows what the agent saw and who acted."""
+    data = {'event': 'agent_read', 'by': session['user']['login'], 'task': task, 'model': llm['kind'] if llm else 'cloudhop', 'tools': used[:50]}
+    # Only while the project exists: a request still waiting on the model when the project (or profile) is deleted
+    # must not write history back for it.
+    db.run('INSERT INTO reports (project_id, at, event, data) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)',
+           project_id, now_ms(), 'agent_read', json.dumps(data), project_id)
 
 
 # A plain command is only these words: an action, a cloud and a little filler ("please switch to gcp", "check aws
@@ -534,7 +548,7 @@ async def user_mcp_tools(user_id):
 
 
 def recent_activity(project_id):
-    rows = db.all('SELECT at, event, data FROM reports WHERE project_id = ? ORDER BY at DESC, id DESC LIMIT 40', project_id)
+    rows = db.all("SELECT at, event, data FROM reports WHERE project_id = ? AND event != 'agent_read' ORDER BY at DESC, id DESC LIMIT 40", project_id)
     return [{**json.loads(row['data']), 'at': datetime.fromtimestamp(row['at'] / 1000, timezone.utc).isoformat()} for row in rows]
 
 
@@ -552,9 +566,20 @@ async def explain(project_id: str, request: Request, session=Session):
     what = f'Pipeline run {run_id} failed. Read its log and explain why.' if run_id else "This project's latest platform move stopped or failed. Check recent activity and explain why."
     try:
         mcp, _notes = await user_mcp_tools(session['user']['id'])
-        return await agent.respond(what, public_project(row), lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], can_propose=False, llm=llm, mcp=mcp)
+        used = []
+        try:
+            return await agent.respond(what, public_project(row), lambda: project_access(row), lambda: recent_activity(project_id), session['user']['id'], can_propose=False, llm=llm, mcp=mcp, used=used)
+        finally:
+            record_agent(project_id, session, 'explain', llm, used)
     except agent.AgentError as error:
         raise RepoError(503, str(error)) from error
+
+
+@router.get('/api/projects/{project_id}/activity/verify')
+def verify_activity(project_id: str, session=Session):
+    """Whether this project's activity log is unchanged since it was written. Save head somewhere outside Cloudhop and
+    compare later: a different head means rows were changed or removed."""
+    return db.verify_chain(get_row('projects', project_id, session['user']['id'])['id'])
 
 
 # Domains: the user's custom domain, and a read-only check of what pointing it at the site would take.

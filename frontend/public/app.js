@@ -328,6 +328,7 @@ const EVENTS = {
   rolled_back: ['undo', 'info', (event) => `Rolled back to ${CLOUD_NAMES[event.cloud]}`],
   destroyed: ['trash', '', (event) => `Removed everything on ${CLOUD_NAMES[event.cloud]}`],
   verified: ['shield', 'info', (event) => `Connection to ${CLOUD_NAMES[event.cloud]} works`],
+  agent_read: ['search', '', (event) => `Agent (${event.task}) used ${event.tools?.length ? event.tools.map((call) => call.tool).join(', ') : 'no tools'}${event.by ? ` for ${event.by}` : ''}`],
   access: ['key', 'info', (event) => `Checked what Cloudhop may do on ${CLOUD_NAMES[event.cloud]}`],
   report: ['wallet', '', (event) => `Costs and server data refreshed from ${CLOUD_NAMES[event.cloud]}`],
   report_token_rotated: ['key', '', (event) => `${event.by} issued a new report token`],

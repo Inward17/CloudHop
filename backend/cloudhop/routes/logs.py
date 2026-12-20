@@ -20,7 +20,7 @@ LOG_LEVEL = {
 }
 LOG_SOURCE = {
     'requested': 'you', 'move_started': 'you', 'paused': 'you', 'report_token_rotated': 'you', 'hosting_found': 'you',
-    'move_step': 'agent', 'moved': 'agent',
+    'move_step': 'agent', 'moved': 'agent', 'agent_read': 'agent',
 }
 
 
