@@ -1,5 +1,6 @@
 const root = document.getElementById('app');
 const toast = document.getElementById('toast');
+const BASE_TITLE = document.title;
 const CLOUDS = ['aws', 'gcp', 'digitalocean', 'hetzner', 'hostinger'];
 // Clouds reached over SSH with secrets kept in the user's CI (no keyless CI sign-in).
 const SSH_CLOUDS = ['digitalocean', 'hetzner', 'hostinger'];
@@ -209,10 +210,15 @@ function select(label, options, props = {}) {
 
 function showToast(message, kind = 'error') {
   clearTimeout(toastTimer);
-  toast.textContent = message ?? '';
+  // Errors stay until dismissed (or the next page), and are announced at once; other notes fade after a while.
+  const error = kind === 'error';
+  toast.setAttribute('role', error ? 'alert' : 'status');
   toast.className = `toast ${kind}`;
+  // Native replaceChildren turns null into a "null" text node, so the button is added only for errors.
+  toast.replaceChildren(text('span', message ?? ''));
+  if (error) toast.append(el('button', { type: 'button', className: 'toast-close', ariaLabel: 'Dismiss', onclick: () => { toast.hidden = true; } }, icon('x', 14)));
   toast.hidden = !message;
-  if (message) toastTimer = setTimeout(() => { toast.hidden = true; }, 7000);
+  if (message && !error) toastTimer = setTimeout(() => { toast.hidden = true; }, 7000);
 }
 
 // Same-origin calls: the HttpOnly session cookie goes along automatically and scripts never see it.
@@ -360,6 +366,8 @@ function setPage(section, ...nodes) {
   const entering = location.hash !== setPage.lastHash || setPage.lastWasSkeleton;
   setPage.lastHash = location.hash;
   setPage.lastWasSkeleton = skeletonShown;
+  // The skip link jumps past the navigation to this page's heading (or the page itself while it loads).
+  const toContent = () => { const target = root.querySelector('main h1') ?? root.querySelector('main'); target.tabIndex = -1; target.focus(); };
   const link = (href, iconName, label, key, count = 0) => el('a', { href, className: `nav-link ${section === key ? 'on' : ''}` }, icon(iconName, 17), text('span', label),
     count ? el('span', { className: 'nav-count', title: `${count} project${count === 1 ? '' : 's'} need you`, ariaLabel: `${count} need you` }, String(count)) : null);
   const waiting = needsCount(projectsCache);
@@ -375,6 +383,7 @@ function setPage(section, ...nodes) {
   });
 
   root.replaceChildren(el('div', { className: 'shell' },
+    el('button', { type: 'button', className: 'skip-link', onclick: toContent }, 'Skip to content'),
     el('nav', { className: 'nav', ariaLabel: 'Main' },
       brand(),
       link('#/', 'home', 'Home', 'home', waiting),
@@ -406,6 +415,15 @@ function setPage(section, ...nodes) {
       link('#/projects', 'folder', 'Projects', 'projects'),
       link('#/accounts', 'users', 'Accounts', 'accounts'),
       el('button', { type: 'button', className: 'nav-link', onclick: (event) => { event.stopPropagation(); document.body.classList.toggle('nav-open'); } }, icon('menu', 17), text('span', 'More')))));
+  // A new page gets its own tab title, and keyboard and screen reader users land on its heading instead of being
+  // thrown back to the top of the document when the link they used is redrawn.
+  const heading = root.querySelector('main h1');
+  // Home's heading is a greeting, so its tab just says Home.
+  if (heading) document.title = `${section === 'home' ? 'Home' : heading.textContent} · ${BASE_TITLE}`;
+  if (entering && !skeletonShown && heading && (document.activeElement === document.body || !document.activeElement?.isConnected)) {
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }
 }
 
 function pageHead({ crumbs = [], title, subtitle, actions = [] }) {
@@ -1066,7 +1084,7 @@ async function renderProfile() {
   const head = el('section', { className: 'card profile-head' },
     avatar(me, 72),
     el('div', { className: 'stack tight grow' },
-      text('h1', me.name || me.login),
+      text('h2', me.name || me.login, 'profile-name'),
       text('p', `@${me.login}${me.email ? ' · ' + me.email : ''}`, 'muted'),
       el('div', { className: 'row' }, me.viaGithub ? pill('Signed in with GitHub', 'ok') : pill('Local admin, for testing', 'warn'), text('span', `Member since ${since}`, 'muted small'))),
     me.viaGithub ? el('button', { className: 'ghost', onclick: () => window.open(`https://github.com/${encodeURIComponent(me.login)}`, '_blank', 'noopener') }, icon('github', 15), 'GitHub profile') : null);
@@ -1728,7 +1746,7 @@ function connectForms(project, accounts, onChange) {
     const saved = accounts.filter((account) => account.kind === cloud);
     const header = el('div', { className: 'row between' }, el('div', { className: 'node-name' }, icon('cloud', 17), CLOUD_NAMES[cloud]), project.clouds[cloud] ? pill('Connected', 'ok') : pill('Not connected'));
     if (!saved.length) {
-      return el('div', { className: 'stack sub-form' }, header, text('p', `No ${CLOUD_NAMES[cloud]} account saved yet.`, 'muted small'), el('div', {}, el('a', { href: `#/accounts?add=${cloud}` }, `Add an ${CLOUD_NAMES[cloud]} account`)));
+      return el('div', { className: 'stack sub-form' }, header, text('p', `No ${CLOUD_NAMES[cloud]} account saved yet.`, 'muted small'), el('div', {}, el('a', { href: `#/accounts?add=${cloud}` }, `Add ${/^[AEIOU]/.test(CLOUD_NAMES[cloud]) ? 'an' : 'a'} ${CLOUD_NAMES[cloud]} account`)));
     }
     const [accountLabel, accountSelect] = select('Account', saved.map((account) => [account.id, account.label]));
     const current = saved.find((account) => account.data[CLOUD_KEYS[cloud]] === project.clouds[cloud]?.[CLOUD_KEYS[cloud]]);
@@ -2295,7 +2313,7 @@ function statusRow(item, used) {
       el('div', { className: 'row' }, text('strong', item.name), mine ? pill('You use this', 'brand') : null),
       text('div', item.description, 'muted small')),
     pill(label, tone),
-    el('a', { href: item.page, target: '_blank', rel: 'noopener noreferrer', className: 'small', ariaLabel: `${item.name} status page` }, icon('external', 14)));
+    el('a', { href: item.page, target: '_blank', rel: 'noopener noreferrer', className: 'icon-link', ariaLabel: `${item.name} status page` }, icon('external', 14)));
 }
 
 async function renderStatus() {
@@ -2452,7 +2470,7 @@ function renderAnalyze() {
   const results = el('div', { className: 'stack', ariaLive: 'polite' });
   const form = el('form', { className: 'card stack' },
     el('div', { className: 'fields' }, repoLabel, trafficLabel),
-    el('div', { className: 'stack tight' }, text('h3', 'Cloud credits'), text('p', 'Plans are ranked by what you actually pay after credits.', 'hint'), credits, el('div', {}, addCredit)),
+    el('div', { className: 'stack tight' }, text('h2', 'Cloud credits', 'h3'), text('p', 'Plans are ranked by what you actually pay after credits.', 'hint'), credits, el('div', {}, addCredit)),
     el('div', {}, submit));
   form.onsubmit = action(submit, async () => {
     const creditList = [...credits.children].map((row) => {
