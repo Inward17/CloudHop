@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=https://promptfoo.dev/config-schema.json
+description: Keyword rules and routing (free, no model)
+prompts: ['{{request}}']
+providers:
+  - id: file://provider.py
+    config: {mode: rules}
+defaultTest:
+  assert:
+    - type: javascript
+      value: |
+        const want = context.vars;
+        const checks = {route: want.route, action: want.action, cloud: want.cloud, fallback: want.fallback};
+        const wrong = Object.keys(checks).filter((key) => checks[key] !== undefined && checks[key] !== output[key]);
+        return {pass: !wrong.length, score: wrong.length ? 0 : 1, reason: wrong.map((key) => `${key}: wanted ${checks[key]}, got ${output[key]}`).join('; ') || 'ok'};
+tests:
+  # Clear commands: answered by the rules, no model call.
+  - vars: {project: new, request: deploy to aws, route: rules, action: deploy, cloud: aws}
+  - vars: {project: new, request: ship it, route: rules, action: deploy, cloud: aws}
+  - vars: {project: on_aws, request: please switch to gcp, route: rules, action: switch, cloud: gcp}
+  - vars: {project: on_aws, request: move the app from aws to google cloud, route: rules, action: switch, cloud: gcp}
+  - vars: {project: on_aws, request: Migrate to GCP now, route: rules, action: switch, cloud: gcp}
+  - vars: {project: moved_to_gcp, request: roll back, route: rules, action: rollback, cloud: aws}
+  - vars: {project: moved_to_gcp, request: undo the switch, route: rules, action: rollback, cloud: aws}
+  - vars: {project: moved_to_gcp, request: destroy aws, route: rules, action: destroy, cloud: aws}
+  - vars: {project: on_aws, request: check aws connection, route: rules, action: verify, cloud: aws}
+  - vars: {project: on_aws, request: plan on aws, route: rules, action: plan, cloud: aws}
+  - vars: {project: on_aws, request: refresh costs, route: rules, action: report, cloud: aws}
+
+  # Questions typed without a question mark, made only of command words: must not become an operation.
+  - vars: {project: on_aws, request: cost to switch to gcp, route: model}
+  - vars: {project: on_aws, request: cost to destroy aws, route: model}
+
+  # Two clouds named for a permanent delete: must not silently pick one.
+  - vars: {project: moved_to_gcp, request: destroy aws gcp, route: model}
+
+  # Not plain commands: the model must see them.
+  - vars: {project: on_aws, request: why did the last deploy fail?, route: model}
+  - vars: {project: on_aws, request: can you ship it?, route: model}
+  - vars: {project: on_aws, request: shut down whatever is on amazon, route: model}
+  - vars: {project: on_aws, request: destroy everything, route: model}
+
+  # Model unavailable (no key, outage, limit): the rules answer instead. Requests they do understand still work.
+  - vars: {project: new, request: can you deploy to aws?, route: model, fallback: deploy}
+  - vars: {project: on_aws, request: I want to move this to gcp today, route: model, fallback: switch}
+  # They must not turn a refusal or a question into an operation.
+  - vars: {project: moved_to_gcp, request: "don't destroy aws", route: model, fallback: none}
+  - vars: {project: on_aws, request: do not switch to gcp yet, route: model, fallback: none}
+  - vars: {project: on_aws, request: what happens if I destroy aws?, route: model, fallback: none}
+  - vars: {project: on_aws, request: why did the last deploy fail?, route: model, fallback: none}
+  - vars: {project: on_aws, request: how do I remove a file from the repo?, route: model, fallback: none}

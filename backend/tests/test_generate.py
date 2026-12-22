@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 from cryptography.exceptions import InvalidTag
@@ -184,6 +185,21 @@ def test_destroy_demands_typed_confirmation_and_unknown_text_gets_help():
     assert 'no previous' in proposal_for('roll back', BOTH)['reply']
     assert proposal_for('roll back', {**BOTH, 'previous': 'gcp'})['cloud'] == 'gcp'
     assert 'switch to gcp' in proposal_for('deploy to gcp', BOTH)['reply']
+
+
+def test_a_keyword_in_a_question_or_a_refusal_proposes_nothing():
+    """The same table checks the demo's copy of the rules (demo/engine/intent.test.mjs)."""
+    cases = json.loads((Path(__file__).parents[2] / 'demo/engine/intent.cases.json').read_text(encoding='utf-8'))
+    for text, action in cases:
+        assert proposal_for(text, {**BOTH, 'active': 'gcp', 'previous': 'aws'}).get('action') == action, text
+
+
+def test_every_choice_the_model_can_make_still_becomes_that_operation():
+    from cloudhop.agent import PHRASES
+    for action, phrase in PHRASES.items():
+        cloud = 'gcp' if action in ('switch', 'rollback') else 'aws'
+        proposal = proposal_for(phrase.format(cloud), {**BOTH, 'active': 'aws', 'previous': 'gcp'})
+        assert (proposal.get('action'), proposal.get('cloud')) == (action, cloud), action
 
 
 def test_reports_move_active_cloud_only_when_traffic_moved():

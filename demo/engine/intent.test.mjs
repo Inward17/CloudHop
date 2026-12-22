@@ -35,4 +35,9 @@ const chain = { ...project(['gcp', 'hetzner'], 'hetzner'), previous: 'gcp', serv
 const rolled = proposalFor('roll back', chain).costChange;
 assert.deepEqual([rolled.from, rolled.to, rolled.afterRemoving], [43, 43, 38]);
 assert.equal(proposalFor('roll back', { ...chain, servers: null }).costChange, null);
+// What counts as a request. The backend's test_generate.py checks the same file, so the two copies cannot drift.
+const onGcp = { ...project(['gcp'], 'gcp'), previous: 'aws' };
+for (const [text, action] of JSON.parse(readFileSync(new URL('./intent.cases.json', import.meta.url), 'utf8'))) {
+  assert.equal(proposalFor(text, onGcp).action ?? null, action, text);
+}
 console.log('demo intent: ok');
