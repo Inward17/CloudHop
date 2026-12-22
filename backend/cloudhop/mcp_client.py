@@ -53,6 +53,7 @@ def _messages(response):
     return answer if isinstance(answer, list) else [answer]
 
 
+@net.guard('The MCP server')
 class Server:
     def __init__(self, url, token=None):
         self.url, self.token, self.session, self.next_id = check_address(url), token, None, 0
@@ -80,7 +81,10 @@ class Server:
             raise RepoError(502, 'The MCP server gave no answer to the request.')
         if 'error' in answer:
             raise RepoError(502, f"The MCP server said: {str((answer['error'] or {}).get('message'))[:200]}")
-        return answer.get('result') or {}
+        result = answer.get('result') or {}
+        if not isinstance(result, dict):
+            raise RepoError(502, 'The MCP server gave an answer Cloudhop does not understand.')
+        return result
 
     async def request(self, method, params=None):
         self.next_id += 1

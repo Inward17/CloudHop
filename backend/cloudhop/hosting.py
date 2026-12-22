@@ -113,6 +113,7 @@ def _same_repo(owner, name, repo):
 
 # Cloudflare Pages
 
+@net.guard('The platform')
 class CloudflarePages:
     API = 'https://api.cloudflare.com/client/v4'
 
@@ -216,6 +217,7 @@ class CloudflarePages:
 
 # Vercel
 
+@net.guard('The platform')
 class Vercel:
     API = 'https://api.vercel.com'
 
@@ -316,6 +318,7 @@ class PlatformUnavailable(RepoError):
 
 # Render
 
+@net.guard('The platform')
 class Render:
     """Render services built from a GitHub repo. Moves to Render create a static site, which is free and fits sites
     coming from Vercel or Cloudflare Pages. Render returns variable values, so nothing has to be re-entered."""
@@ -451,6 +454,7 @@ class NeedsGitAccess(RepoError):
 
 # Netlify
 
+@net.guard('The platform')
 class Netlify:
     """Git-linked static sites. Netlify keeps secret values to itself, so they are asked for like Vercel's.
 
@@ -549,6 +553,7 @@ class Netlify:
 
 # Koyeb
 
+@net.guard('The platform')
 class Koyeb:
     """A web service built from the repo with buildpacks, on Koyeb's free instance. Shapes follow Koyeb's generated
     API client (koyeb-api-client-go); not yet checked against a real account."""
@@ -644,6 +649,7 @@ class Koyeb:
 
 # Railway
 
+@net.guard('The platform')
 class Railway:
     """A service built from the repo in a new Railway project. Railway's API does not say which repo an existing
     service builds from, so Cloudhop cannot find sites there, only move to it. Not yet checked against a real account."""
@@ -741,6 +747,7 @@ class Railway:
 HEROKU_HEADERS = {'Accept': 'application/vnd.heroku+json; version=3'}
 
 
+@net.guard('The platform')
 class Heroku:
     """A Heroku app built from a source archive of the repo. Heroku's API keeps no GitHub link, so Cloudhop cannot
     find apps there and hands Heroku a short-lived archive link from the code host for each build. Paid dynos only.
@@ -813,6 +820,7 @@ def fly_headers(token):
     return {'Authorization': token} if token.startswith('FlyV1 ') else {}
 
 
+@net.guard('The platform')
 class FlyIO:
     """A Fly.io app deployed by a GitHub Actions workflow in the user's repo. Fly's API cannot build from GitHub, so
     Cloudhop creates the app, opens a pull request with fly.toml, the workflow and (if missing) a Dockerfile, and the
@@ -944,6 +952,7 @@ class FlyIO:
 
 # Northflank
 
+@net.guard('The platform')
 class Northflank:
     """A combined service (build and run) from the repo in a new Northflank project, built with buildpacks on the
     smallest plan. Shapes follow Northflank's API reference; not yet checked against a real account. The plan id of
@@ -1071,6 +1080,7 @@ class Northflank:
 
 # DigitalOcean App Platform
 
+@net.guard('The platform')
 class DigitalOceanApps:
     name_limit = 32
     """A static site on DigitalOcean App Platform (free for static sites), built from the repo by DigitalOcean's
@@ -1184,6 +1194,7 @@ PAGES_ACTIONS = {
 }
 
 
+@net.guard('The platform')
 class GitHubPages:
     """A static site on GitHub Pages, built and published by a GitHub Actions workflow Cloudhop opens a pull request
     for. Uses the project's own GitHub access (no platform token), so `token` here is that GitHub token. Cloudhop
@@ -1313,6 +1324,7 @@ class GitHubPages:
 
 # Coolify
 
+@net.guard('The platform')
 class Coolify:
     """An app on the user's own Coolify (cloud or self-hosted), built with Nixpacks and served as static files.
     The saved secret holds the instance address and its API token. Every call checks the address is a public

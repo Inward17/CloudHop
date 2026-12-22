@@ -179,7 +179,7 @@ def analyze_files(files):
         if name == 'package.json':
             try:
                 pkg = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 unknowns.append(f'Could not parse {path}')
                 continue
             if not isinstance(pkg, dict):
@@ -221,9 +221,10 @@ def analyze_files(files):
             service['hasDockerfile'] = True
             service['runtime'] = service['runtime'] or 'container'
             for ports in re.findall(r'^[ \t]*EXPOSE[ \t]+([^\r\n]+)', text, re.IGNORECASE | re.MULTILINE):
-                tcp = next((token for token in ports.split('#', 1)[0].split() if re.fullmatch(r'\d+(?:/tcp)?', token, re.IGNORECASE)), None)
-                if tcp:
-                    service['port'] = int(tcp.split('/')[0])
+                tokens = [re.fullmatch(r'([0-9]{1,5})(?:/tcp)?', token, re.IGNORECASE) for token in ports.split('#', 1)[0].split()]
+                port = next((int(match[1]) for match in tokens if match and 1 <= int(match[1]) <= 65535), None)
+                if port:
+                    service['port'] = port
                     break
         elif name == 'Procfile':
             if re.search(r'^worker:', text, re.MULTILINE):

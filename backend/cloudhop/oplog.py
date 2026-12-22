@@ -28,8 +28,13 @@ PATTERNS = [
     (re.compile(r'-----BEGIN [A-Z ]+-----[\s\S]*?(?:-----END [A-Z ]+-----|$)'), '[redacted key]'),
     # Bearer and Basic credentials, wherever they appear.
     (re.compile(r'\b(Bearer|Basic)\s+[\w\-.~+/=]{8,}', re.I), r'\1 [redacted]'),
-    # name=value and "name": "value" where the name sounds secret.
-    (re.compile(rf'(["\']?(?<![\w-]){SECRET_NAME}["\']?\s*[:=]\s*)(["\']?)[^\s"\',;&}}]+\2', re.I), r'\1\2[redacted]\2'),
+    # name=value and "name": "value" where the name sounds secret. A quoted value goes whole, spaces and all, up to its
+    # closing quote or the end of the line; the same for JSON inside a string, where the quotes are escaped.
+    (re.compile(rf'((?<![\w-]){SECRET_NAME}(?:\\*["\'])?\s*[:=]\s*)"(?:[^"\\\n]|\\[^\n])+"?', re.I), r'\1"[redacted]"'),
+    (re.compile(rf"((?<![\w-]){SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*)'(?:[^'\\\n]|\\[^\n])+'?", re.I), r"\1'[redacted]'"),
+    (re.compile(rf'((?<![\w-]){SECRET_NAME}(?:\\*["\'])?\s*[:=]\s*\\+["\'])[^"\'\\\n]+', re.I), r'\1[redacted]'),
+    # Unquoted: up to a space, a quote, & or }. A comma or semicolon ends it only when nothing follows directly.
+    (re.compile(rf'((?<![\w-]){SECRET_NAME}["\']?\s*[:=]\s*)(?!\[redacted)[^\s"\',;&}}\\][^\s"\',;&}}]*(?:[,;]+[^\s"\',;&}}]+)*', re.I), r'\1[redacted]'),
     # Environment-style assignments: DATABASE_URL=..., API_KEY=...
     (re.compile(r'\b([A-Z][A-Z0-9_]{2,})=(?!\[redacted)\S+'), r'\1=[redacted]'),
     # Passwords inside URLs: scheme://user:password@host. Starts only at a word start, so long words stay linear.

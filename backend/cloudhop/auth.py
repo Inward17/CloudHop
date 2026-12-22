@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, Response
 
 from . import db, net
 from .errors import AuthError
-from .store import random_token, sha256
+from .store import random_token, sha256, strict_json
 from .timeutil import now_ms
 
 SESSION_COOKIE = 'cloudhop_session'
@@ -137,7 +137,7 @@ async def admin_login(request, env):
     if len(failures) >= ADMIN_FAILURE_LIMIT:
         raise AuthError(429, 'Too many wrong tokens. Try again in 15 minutes.')
     try:
-        body = await request.json()
+        body = strict_json(await request.body())
     except ValueError:
         body = {}
     token = body.get('token') if isinstance(body, dict) else None
@@ -165,6 +165,7 @@ def github_authorize(env, extra_cookies=()):
     return redirect(f'https://github.com/login/oauth/authorize?{query}', [cookie(env, STATE_COOKIE, state, 600), *extra_cookies])
 
 
+@net.guard('GitHub')
 async def exchange_code(env, code):
     """The GitHub user token is used during the callback only, then dropped."""
     response = await net.client.post('https://github.com/login/oauth/access_token', headers={'Accept': 'application/json'},
@@ -178,6 +179,7 @@ async def exchange_code(env, code):
     return token
 
 
+@net.guard('GitHub')
 async def github_as_user(token, path):
     response = await net.client.get(f'https://api.github.com{path}', headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'})
     if not response.is_success:

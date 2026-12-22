@@ -23,6 +23,7 @@ def parse_repo(text):
     return {'owner': match.group(1), 'repo': match.group(2)}
 
 
+@net.guard('GitHub')
 async def github_api(path, token=None, method='GET', body=None):
     headers = {'Accept': 'application/vnd.github+json'}
     if token:
@@ -69,6 +70,7 @@ def app_jwt(app_id, private_key_pem, now=None):
 _installation_tokens = {}  # installation id -> (token, expires ms)
 
 
+@net.guard('GitHub')
 async def installation_token(env, installation_id):
     cached = _installation_tokens.get(installation_id)
     if cached and cached[1] > now_ms() + 60_000:
@@ -80,11 +82,13 @@ async def installation_token(env, installation_id):
     return result['token']
 
 
+@net.guard('GitHub')
 async def installation_details(env, installation_id):
     """Owner, repo selection ("all" or "selected") and the permissions the person granted."""
     return await github_api(f'/app/installations/{installation_id}', app_jwt(env['GITHUB_APP_ID'], env['GITHUB_APP_PRIVATE_KEY']))
 
 
+@net.guard('GitHub')
 async def installation_owner(env, installation_id):
     return (await installation_details(env, installation_id))['account']['login']
 
@@ -110,6 +114,7 @@ async def fetch_manifests(repo, token=None):
     return result
 
 
+@net.guard('GitHub')
 async def _fetch_manifests(repo, token=None):
     """Public repos only. `token` is the server's own GitHub token, there to raise the rate limit; it may reach private
     repos, and anyone signed in can ask for any repo here, so a repo that is not public is refused before reading."""

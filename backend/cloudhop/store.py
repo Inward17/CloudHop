@@ -12,6 +12,45 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .timeutil import js_round
 
 
+MAX_JSON_DEPTH = 50
+
+
+def _too_deep(value):
+    level = [value]
+    for _ in range(MAX_JSON_DEPTH):
+        level = [child for item in level if isinstance(item, (dict, list)) for child in (item.values() if isinstance(item, dict) else item)]
+        if not level:
+            return False
+    return True
+
+
+def strict_json(raw):
+    """Parses JSON from outside and raises ValueError for anything Cloudhop could not store and send back: Python also
+    reads NaN, Infinity, half of a surrogate pair and very deep nesting, and then fails when it writes the answer."""
+    try:
+        value = json.loads(raw)
+    except RecursionError as error:
+        raise ValueError('JSON is nested too deeply') from error
+    if _too_deep(value):
+        raise ValueError('JSON is nested too deeply')
+    json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+    return value
+
+
+def report_data(raw):
+    """A stored report. Ones saved before strict_json was used can hold values that no answer can carry: those values
+    read as None (or '?' for half a character), so one old report cannot break every page that lists it."""
+    try:
+        return strict_json(raw)
+    except ValueError:
+        pass
+    try:
+        data = json.loads(raw, parse_constant=lambda _name: None)
+        return {} if _too_deep(data) else json.loads(json.dumps(data, ensure_ascii=False).encode('utf-8', 'replace'))
+    except (ValueError, RecursionError):
+        return {}
+
+
 def sha256(text):
     return base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
 

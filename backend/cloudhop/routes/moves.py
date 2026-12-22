@@ -148,7 +148,7 @@ async def plan_move(project_id: str, request: Request, session=Session):
     """The dry run: nothing changes on any platform until the plan is approved."""
     row = get_row('projects', project_id, session['user']['id'])
     body = await read_json(request)
-    return await make_move_plan(row, session['user']['id'], body.get('to'), body.get('accountId'))
+    return await make_move_plan(row, session['user']['id'], str(body.get('to')), body.get('accountId'))
 
 
 async def make_move_plan(row, user_id, target, account_id):
