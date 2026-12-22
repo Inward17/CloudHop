@@ -26,6 +26,7 @@ pool:
 jobs:
   - job: cloudhop
     timeoutInMinutes: 90
+    cancelTimeoutInMinutes: 10
     steps:
       - checkout: self
       - bash: |
@@ -40,6 +41,30 @@ jobs:
           export CLOUDHOP_REQUEST
           bash .cloudhop/ci.sh
         displayName: Cloudhop
+        timeoutInMinutes: 75 # Leaves the job time for the step below.
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          CLOUDHOP_ENV: $(CLOUDHOP_ENV)
+          CLOUDHOP_REPORT_TOKEN: $(CLOUDHOP_REPORT_TOKEN)
+          DIGITALOCEAN_TOKEN: $(DIGITALOCEAN_TOKEN)
+          HCLOUD_TOKEN: $(HCLOUD_TOKEN)
+          CLOUDHOP_SSH_KEY: $(CLOUDHOP_SSH_KEY)
+          CLOUDHOP_REQUEST_PARAM: ${{ parameters.request }}
+      # A cancelled or timed-out switch or rollback is killed with the app stopped. This restarts it where it was running.
+      - bash: |
+          set -euo pipefail
+          [ -f .cloudhop/unfinished ] || exit 0
+          # Ask Azure DevOps for a short-lived OIDC token for the "cloudhop" service connection.
+          CLOUDHOP_OIDC_TOKEN="$(curl -fsS -X POST -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" -H 'Content-Type: application/json' -d '{}' \
+            "$SYSTEM_OIDCREQUESTURI?api-version=7.1&serviceConnectionId=$(CLOUDHOP_SERVICE_CONNECTION_ID)" | jq -r .oidcToken)"
+          export CLOUDHOP_OIDC_TOKEN CLOUDHOP_ACTION=recover CLOUDHOP_CLOUD='${{ parameters.cloud }}' CLOUDHOP_SOURCE="$(echo '${{ parameters.source }}' | xargs)"
+          export CLOUDHOP_SHA="$(Build.SourceVersion)" CLOUDHOP_RUN_ID="$(Build.BuildId)"
+          # Free text, so it arrives through the environment, never pasted into the script. run.sh checks its format.
+          CLOUDHOP_REQUEST="$(printf '%s' "$CLOUDHOP_REQUEST_PARAM" | tr -d ' ')"
+          export CLOUDHOP_REQUEST
+          bash .cloudhop/ci.sh
+        displayName: Restart the app if a switch was cut short
+        condition: or(failure(), canceled())
         env:
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
           CLOUDHOP_ENV: $(CLOUDHOP_ENV)

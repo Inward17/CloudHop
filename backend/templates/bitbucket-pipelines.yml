@@ -21,4 +21,9 @@ pipelines:
           oidc: true
           script:
             - export CLOUDHOP_OIDC_TOKEN="$BITBUCKET_STEP_OIDC_TOKEN" CLOUDHOP_SHA="$BITBUCKET_COMMIT" CLOUDHOP_RUN_ID="$BITBUCKET_BUILD_NUMBER"
-            - bash .cloudhop/ci.sh
+            # Stops the script before Bitbucket would, so an unfinished switch can still put the app back.
+            - timeout -k 5m 75m bash .cloudhop/ci.sh
+          # A switch or rollback that was cut short leaves the app stopped. This restarts it where it was running.
+          after-script:
+            - export CLOUDHOP_OIDC_TOKEN="$BITBUCKET_STEP_OIDC_TOKEN" CLOUDHOP_SHA="$BITBUCKET_COMMIT" CLOUDHOP_RUN_ID="$BITBUCKET_BUILD_NUMBER"
+            - "[ ! -f .cloudhop/unfinished ] || CLOUDHOP_ACTION=recover bash .cloudhop/ci.sh"

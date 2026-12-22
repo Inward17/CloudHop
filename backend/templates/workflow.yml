@@ -60,6 +60,7 @@ jobs:
           tofu_version: 1.13.2
           tofu_wrapper: false
       - name: Run
+        timeout-minutes: 75 # Leaves the job time to put the app back below.
         env:
           ACTION: ${{ inputs.action }}
           CLOUD: ${{ inputs.cloud }}
@@ -72,3 +73,23 @@ jobs:
           HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
           CLOUDHOP_SSH_KEY: ${{ secrets.CLOUDHOP_SSH_KEY }}
         run: bash .cloudhop/run.sh "$ACTION" "$CLOUD" "$SOURCE" "$REQUEST"
+      # A cancelled or timed-out switch or rollback is killed with the app stopped. These restart it where it was running.
+      # Only those two actions have a source. The first AWS sign-in lasts an hour, so sign in again.
+      - if: (failure() || cancelled()) && inputs.source != '' && steps.cfg.outputs.aws_role != ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ steps.cfg.outputs.aws_role }}
+          aws-region: ${{ steps.cfg.outputs.aws_region }}
+          role-duration-seconds: 3600
+      - name: Restart the app if a switch was cut short
+        if: (failure() || cancelled()) && inputs.source != ''
+        env:
+          CLOUD: ${{ inputs.cloud }}
+          SOURCE: ${{ inputs.source }}
+          REQUEST: ${{ inputs.request }}
+          CLOUDHOP_REPORT_TOKEN: ${{ secrets.CLOUDHOP_REPORT_TOKEN }}
+          DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          CLOUDHOP_SSH_KEY: ${{ secrets.CLOUDHOP_SSH_KEY }}
+        run: bash .cloudhop/run.sh recover "$CLOUD" "$SOURCE" "$REQUEST"

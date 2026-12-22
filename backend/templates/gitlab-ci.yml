@@ -18,5 +18,11 @@ cloudhop:
   variables:
     CLOUDHOP_SHA: $CI_COMMIT_SHA
     CLOUDHOP_RUN_ID: $CI_PIPELINE_ID
+    # Leaves the job time to run after_script when the script takes too long.
+    RUNNER_SCRIPT_TIMEOUT: 75m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 10m
   script:
     - bash .cloudhop/ci.sh
+  # A cancelled or timed-out switch or rollback is killed with the app stopped. This restarts it where it was running.
+  after_script:
+    - "[ ! -f .cloudhop/unfinished ] || CLOUDHOP_ACTION=recover bash .cloudhop/ci.sh"

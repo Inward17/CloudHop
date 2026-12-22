@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from .. import agent, db, mcp_client
 from ..analyze import analyze_files
 from ..errors import RepoError
-from ..generate import bootstrap_for, cloud_config, deploy_issues, install_files, trust_for, validate_cloud_input
+from ..generate import CLOUD_TITLES, bootstrap_for, cloud_config, deploy_issues, install_files, trust_for, validate_cloud_input
 from ..github import fetch_manifests, parse_repo
 from .. import hosting
 from ..intent import proposal_for
@@ -56,17 +56,18 @@ async def receive_report(request: Request):
         return {'ok': True}
     # Moving the active-cloud pointer needs the approved run this report belongs to: the newest one for the project,
     # for the same action and cloud, not already used. Delayed, duplicate or unrelated reports are kept but change nothing.
-    reason = report_rejection(row['id'], body)
-    if reason:
-        db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'report_ignored',
-               json.dumps({'event': 'report_ignored', 'reported': body['event'], 'cloud': body['cloud'], 'reason': reason}))
-        return {'ok': True, 'applied': False, 'reason': reason}
-    # The row read above is from before this request's body was read; an approval may have changed it since. Read it
-    # again and write under the lock, so a change made meanwhile is built on, not overwritten.
+    # The check, the row it builds on (an approval may have changed it since the read above) and the writes happen under
+    # one lock and in one transaction: a restart in between must not use up the run without moving the app.
     with db.locked():
+        reason = report_rejection(row['id'], body)
+        if reason:
+            db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'report_ignored',
+                   json.dumps({'event': 'report_ignored', 'reported': body['event'], 'cloud': body['cloud'], 'reason': reason}))
+            return {'ok': True, 'applied': False, 'reason': reason}
         row = db.one('SELECT * FROM projects WHERE id = ?', row['id'])
         following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
         db.batch([
+            ("UPDATE runs SET status = 'reported' WHERE id = ?", (body['requestId'],)),
             ('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', (row['id'], now_ms(), body['event'], raw)),
             ('UPDATE projects SET active = ?, previous = ?, url = ?, servers = ? WHERE id = ?',
              (following['active'], following['previous'], following['url'], json.dumps(next_servers(billed_servers(row), body)), row['id'])),
@@ -75,7 +76,7 @@ async def receive_report(request: Request):
 
 
 def report_rejection(project_id, body):
-    """Why a state-changing report must not be applied, or None. Claims the run, so a second copy is refused."""
+    """Why a state-changing report must not be applied, or None. The caller marks the run as reported."""
     request_id = body.get('requestId')
     run = db.one('SELECT * FROM runs WHERE id = ? AND project_id = ?', request_id, project_id) if isinstance(request_id, str) and request_id else None
     if not run:
@@ -88,8 +89,22 @@ def report_rejection(project_id, body):
         return 'The report does not match the approved source.'
     if db.one('SELECT 1 FROM runs WHERE project_id = ? AND at > ?', project_id, run['at']):
         return 'A newer action was approved since this run started.'
-    if not db.run("UPDATE runs SET status = 'reported' WHERE id = ? AND status = 'requested'", run['id']):
+    if run['status'] != 'requested':
         return 'This run already reported.'
+    return None
+
+
+def action_conflict(row, action, cloud, source):
+    """Why an approved action no longer fits where the app runs now, or None. An approval can be old: a second tab, a
+    saved link. A switch copies its source's database over the target's, so from the wrong cloud it would overwrite
+    live data with an old copy."""
+    active, previous = row['active'], row['previous']
+    if action in ('switch', 'rollback') and source != active:
+        return f"The app now runs on {CLOUD_TITLES[active]}, not {CLOUD_TITLES[source]}. Refresh the page and start again." if active in CLOUD_TITLES else 'The app is not running on a cloud yet. Deploy it first.'
+    if action == 'rollback' and cloud != previous:
+        return f'There is no earlier version on {CLOUD_TITLES[cloud]} to roll back to.'
+    if action == 'deploy' and active in CLOUD_TITLES and cloud != active:
+        return f'The app runs on {CLOUD_TITLES[active]}. To move it with its data, switch to {CLOUD_TITLES[cloud]} instead.'
     return None
 
 
@@ -336,7 +351,8 @@ async def connect_cloud(project_id: str, cloud: str, request: Request, session=S
         for other in db.all('SELECT repo, clouds FROM projects WHERE user_id = ? AND id != ?', user_id, project_id):
             if (json.loads(other['clouds']).get('hostinger') or {}).get('host') == body.get('host'):
                 raise RepoError(409, f"{other['repo']} already uses the Hostinger server {body.get('host')}. Use one server per project.")
-    clouds = {**json.loads(row['clouds']), cloud: cloud_config(cloud, body, row['repo'])}
+    # Read again: another cloud may have been connected while this request waited for the code host.
+    clouds = {**json.loads(get_row('projects', project_id, user_id)['clouds']), cloud: cloud_config(cloud, body, row['repo'])}
     db.run('UPDATE projects SET clouds = ? WHERE id = ? AND user_id = ?', json.dumps(clouds), project_id, user_id)
     name = 'cloudhop-aws.yml' if cloud == 'aws' else 'cloudhop-gcp.sh' if cloud == 'gcp' else f'cloudhop-{cloud}-setup.txt'
     return {'clouds': clouds, 'bootstrap': bootstrap_for(cloud, row['repo'], body, trust, row['provider']), 'bootstrapName': name}
@@ -391,6 +407,10 @@ async def run_action(project_id: str, request: Request, session=Session):
     # Guardrail: one action at a time per project, so a deploy can never race a switch or a destroy.
     if any(run['status'] != 'completed' for run in await adapter.runs(cred, row['repo'])):
         raise RepoError(409, 'Another action is still running for this project. Wait for it to finish.')
+    # Read again: a report may have moved the app since this request started. Nothing below waits before the reservation.
+    conflict = action_conflict(get_row('projects', row['id'], session['user']['id']), action, cloud, source)
+    if conflict:
+        raise RepoError(409, conflict)
     # Reserve in one statement: two approvals that both passed the check above cannot both get here. The window covers
     # a run the code host has not listed yet.
     request_id = random_token()[:32]
