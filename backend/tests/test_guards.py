@@ -146,6 +146,7 @@ def test_at_most_twenty_credits():
 def test_switch_and_rollback_need_another_connected_source_cloud(client, fake_hosts):
     hosts = fake_hosts(github_routes())
     project = cloud_project(client, 'aws', 'gcp')
+    db.run("UPDATE projects SET active = 'gcp' WHERE id = ?", project)
     for action in ('switch', 'rollback'):
         for source in ('aws', 'hetzner', 'azure', '', None):
             answer = client.post(f'/api/projects/{project}/run', json={'action': action, 'cloud': 'aws', 'source': source, 'approved': True}, headers=ORIGIN)
