@@ -1,12 +1,18 @@
 """One shared HTTP client for every outside call. Tests swap it for one with a fake transport."""
 import asyncio
+import functools
+import inspect
 import ipaddress
+import logging
 import socket
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from . import oplog
+from .errors import RepoError
+
+log = logging.getLogger('cloudhop')
 
 
 async def _note_provider_error(response):
@@ -30,6 +36,28 @@ def use(transport):
     global client, check_addresses
     client = _client(transport)
     check_addresses = False
+
+
+def guard(service):
+    """Decorator for the code that reads another service's answers: a function, or every async method of a class. An
+    answer in an unexpected shape becomes one clear error for the user instead of a crash. The details, with where it
+    happened, go to the operator log, so a mistake in Cloudhop's own code is still found."""
+    def wrap(call):
+        if isinstance(call, type):
+            for name, method in list(vars(call).items()):
+                if inspect.iscoroutinefunction(method):
+                    setattr(call, name, wrap(method))
+            return call
+
+        @functools.wraps(call)
+        async def guarded(*args, **kwargs):
+            try:
+                return await call(*args, **kwargs)
+            except (LookupError, TypeError, AttributeError, ValueError, RecursionError) as error:
+                log.warning('%s sent an unexpected answer, or Cloudhop misread it', service, exc_info=error)
+                raise RepoError(502, f'{service} sent an answer Cloudhop does not understand. Try again in a few minutes.') from error
+        return guarded
+    return wrap
 
 
 class UnsafeAddress(Exception):

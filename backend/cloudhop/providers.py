@@ -157,6 +157,7 @@ async def log_tail(url, headers, keep=LOG_TAIL, timeout=60):
         return 504, ''
 
 
+@net.guard('The code host')
 class GitHub:
     API = 'https://api.github.com'
 
@@ -270,6 +271,7 @@ class GitHub:
         }
 
 
+@net.guard('The code host')
 class GitLab:
     """gitlab.com, with a personal or group access token that has the `api` scope."""
     API = 'https://gitlab.com/api/v4'
@@ -339,6 +341,7 @@ class GitLab:
         }
 
 
+@net.guard('The code host')
 class Bitbucket:
     """Bitbucket Cloud, with an Atlassian API token plus the account email (app passwords stop working June 2026)."""
     API = 'https://api.bitbucket.org/2.0'
@@ -413,6 +416,7 @@ def _azure_parts(repo):
     return organization, project, name, f'https://dev.azure.com/{enc(organization)}/{enc(project)}/_apis'
 
 
+@net.guard('The code host')
 class Azure:
     """Azure DevOps Services, with a personal access token that has Code (read and write) and Build (read and execute)."""
 

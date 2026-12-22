@@ -65,7 +65,7 @@ async def handle(message, tools, user):
     if method == 'tools/list':
         return _result(message_id, {'tools': [tool.spec for tool in tools.values()]})
     if method == 'tools/call':
-        tool = tools.get(params.get('name')) if isinstance(params, dict) else None
+        tool = tools.get(str(params.get('name'))) if isinstance(params, dict) else None
         if not tool:
             return _error(message_id, -32602, 'Unknown tool')
         arguments = params.get('arguments') or {}

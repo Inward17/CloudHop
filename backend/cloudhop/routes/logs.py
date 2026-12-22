@@ -1,11 +1,13 @@
 """Activity logs, operator logs and platform status."""
 
 import json
+import re
 
 from fastapi import APIRouter, Request
 
 from .. import db, oplog, status
 from ..errors import RepoError
+from ..store import report_data
 from ..timeutil import now_ms
 from ..jobs import JOBS, jobs_state
 from ..web import DAY, Operator, Session, get_row
@@ -37,10 +39,10 @@ def uptime_log(checks, repo, project_id):
 
 
 def report_entry(row):
-    data = json.loads(row['data'])
+    data = report_data(row['data'])
     level = LOG_LEVEL.get(row['event'], 'info')
     if row['event'] == 'move_step':
-        level = {'failed': 'error', 'waiting': 'warn', 'done': 'ok'}.get(data.get('status'), 'info')
+        level = {'failed': 'error', 'waiting': 'warn', 'done': 'ok'}.get(str(data.get('status')), 'info')
     return {'at': row['at'], 'level': level, 'source': LOG_SOURCE.get(row['event'], 'pipeline'), 'event': row['event'], 'projectId': row['project_id'],
             'repo': row['repo'], 'data': data, 'key': (row['at'], 'r', row['id'])}
 
@@ -49,16 +51,14 @@ def parse_cursor(text):
     """`at.kind.id` from a previous page, so entries that share a timestamp are never skipped. A bare time still works."""
     if not text:
         return None
+    # At most 18 digits per number, which always fits a SQLite integer.
+    if not re.fullmatch(r'-?[0-9]{1,18}(\.[cr]\.-?[0-9]{1,18})?', str(text)):
+        raise RepoError(400, 'Unknown page cursor')
     parts = str(text).split('.')
-    try:
-        if len(parts) == 1:
-            return (int(parts[0]), '', 0)
-        at, kind, row_id = parts
-        if kind not in ('c', 'r'):
-            raise ValueError(kind)
-        return (int(at), kind, int(row_id))
-    except ValueError as error:
-        raise RepoError(400, 'Unknown page cursor') from error
+    if len(parts) == 1:
+        return (int(parts[0]), '', 0)
+    at, kind, row_id = parts
+    return (int(at), kind, int(row_id))
 
 
 LOG_BATCH = 500
@@ -157,7 +157,7 @@ def ops_logs(request: Request, _session=Operator):
         raise RepoError(400, 'Unknown kind')
     before = request.query_params.get('before') or ''
     limit = request.query_params.get('limit') or '100'
-    if not before.isdigit() and before or not limit.isdigit():
+    if not re.fullmatch(r'[0-9]{0,18}', before) or not re.fullmatch(r'[0-9]{1,18}', limit):
         raise RepoError(400, 'Bad cursor')
     entries = oplog.entries(kind, int(before) if before else None, max(1, min(int(limit), 200)))
     return {'entries': entries, 'counts24h': oplog.counts(now_ms() - DAY), 'health': {'backgroundJobs': jobs_state(), 'lastJobRunAt': JOBS['lastRun']},

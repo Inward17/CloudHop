@@ -5,6 +5,7 @@ and these keyword rules answer directly when no API key is set or the model is u
 """
 import re
 
+from .hosting import PLATFORM_TARGETS
 from .plans import cost_change
 
 CLOUD_WORDS = {'aws': 'aws', 'amazon': 'aws', 'gcp': 'gcp', 'google': 'gcp', 'digitalocean': 'digitalocean', 'hetzner': 'hetzner', 'hostinger': 'hostinger'}
@@ -35,6 +36,13 @@ def proposal_for(text, project):
     # (then no estimate is shown rather than a wrong one).
     billed = project['servers'] if 'servers' in project else [active, previous]
 
+    # A site on a hosting platform (Vercel, Cloudflare Pages) has that platform as its active one. Cloudhop's cloud
+    # actions do not apply to it, so say where it runs instead.
+    on_platform = None
+    if active and active not in CLOUD_NAMES:
+        name = PLATFORM_TARGETS.get(active, {}).get('name', 'a hosting platform')
+        on_platform = {'reply': f'App runs on {name}, which deploys it on each push. To move it, open the Hosting tab.'}
+
     def costs(target, standby=None):
         return None if billed is None else cost_change(billed, target, standby=standby)
 
@@ -42,10 +50,12 @@ def proposal_for(text, project):
         return None if cloud in connected else {'reply': f'{CLOUD_NAMES[cloud]} is not connected yet.'}
 
     def only_or(cloud):
-        return cloud or active or (connected[0] if len(connected) == 1 else None)
+        return cloud or (None if on_platform else active) or (connected[0] if len(connected) == 1 else None)
 
     if _has(NOT_A_REQUEST, text):
         return {'reply': f'Nothing proposed: that reads as a question or a request not to do something. {HELP}'}
+    if on_platform and _has(r'\b(switch|move|migrate|hop|roll ?back|undo|revert)\b', text):
+        return on_platform
     if _has(r'\bcosts?\s+(to|of|for)\b', text) and _has(f'{SWITCH}|{ROLLBACK}|{DESTROY}', text):
         return {'reply': 'Is that about costs, or a change? Say "refresh costs" to see spending, or name just the change, like "switch to gcp".'}
     # "Undo the switch" is a rollback, unless it names a cloud the app is not on.
@@ -95,19 +105,21 @@ def proposal_for(text, project):
     if _has(r'\b(cost|costs|spend|credit|credits|bill|refresh)\b', text):
         cloud = only_or(first)
         if not cloud:
-            return {'reply': 'Connect a cloud first.'}
+            return on_platform or {'reply': 'Connect a cloud first.'}
         return require_connected(cloud) or {'action': 'report', 'cloud': cloud, 'source': '', 'summary': f'Refresh cost data from {CLOUD_NAMES[cloud]}', 'warnings': ['AWS charges about $0.01 for each cost query.'] if cloud == 'aws' else []}
     if _has(r'\b(verify|check|test)\b', text):
         cloud = only_or(first)
         if not cloud:
-            return {'reply': 'Connect a cloud first.'}
+            return on_platform or {'reply': 'Connect a cloud first.'}
         return require_connected(cloud) or {'action': 'verify', 'cloud': cloud, 'source': '', 'summary': f'Check connection to {CLOUD_NAMES[cloud]}', 'warnings': []}
     if _has(r'\bplan\b', text):
         cloud = only_or(first)
         if not cloud:
-            return {'reply': 'Connect a cloud first.'}
+            return on_platform or {'reply': 'Connect a cloud first.'}
         return require_connected(cloud) or {'action': 'plan', 'cloud': cloud, 'source': '', 'summary': f'Preview changes on {CLOUD_NAMES[cloud]} without applying them', 'warnings': []}
     if _has(r'\b(deploy|ship|launch|release|update)\b', text):
+        if on_platform:
+            return on_platform
         cloud = only_or(first)
         if not cloud:
             return {'reply': 'Say which cloud to deploy to.'}

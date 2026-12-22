@@ -12,7 +12,7 @@ from ..errors import RepoError
 from ..generate import cloud_access, cloud_account, projects_using_cloud, validate_cloud_input
 from ..platforms import PLATFORMS
 from ..providers import ADAPTERS, PROVIDERS, credentials_for, provider_of
-from ..store import decrypt_with_env, encrypt, public_account, public_project
+from ..store import decrypt_with_env, encrypt, public_account, public_project, report_data
 from ..timeutil import now_ms
 from .projects import llm_accounts, mcp_scope, mcp_server_for
 from ..web import ACCOUNT_SECRETS, CLOUDS, PLATFORM_KINDS, RECONNECT, Session, _token, app_repos, env, get_row, needs_reconnect, read_json
@@ -39,7 +39,7 @@ def list_accounts(session=Session):
 @router.post('/api/accounts', status_code=201)
 async def create_account(request: Request, session=Session):
     body = await read_json(request)
-    kind = body.get('kind')
+    kind = str(body.get('kind'))
     account_id = str(uuid.uuid4())
     data, secret, label = {}, None, None
     if kind in ACCOUNT_SECRETS:
@@ -93,6 +93,8 @@ async def create_account(request: Request, session=Session):
         token = str(body.get('token') or '').strip() or None
         if token and len(token) > 4000:
             raise RepoError(400, 'That token is too long')
+        if token and not (token.isascii() and token.isprintable()):
+            raise RepoError(400, 'That token has characters a token cannot have. Copy it again.')
         server = mcp_client.Server(address, token)
         try:
             hello = await server.connect()
@@ -100,7 +102,8 @@ async def create_account(request: Request, session=Session):
         except RepoError as error:
             raise RepoError(400, f'Could not use that MCP server: {error.message}') from error
         data = {'url': address, 'tools': len(tools), 'readOnlyTools': sum(1 for tool in tools if tool['readOnly'] and not tool['openWorld'])}
-        label = str((hello.get('serverInfo') or {}).get('title') or (hello.get('serverInfo') or {}).get('name') or address)[:60]
+        info = hello.get('serverInfo') if isinstance(hello.get('serverInfo'), dict) else {}
+        label = str(info.get('title') or info.get('name') or address)[:60]
         secret = encrypt(token, env['ENCRYPTION_KEY'], account_id) if token else None
     elif kind in CLOUDS:
         if not validate_cloud_input(kind, body):
@@ -150,7 +153,7 @@ async def account_access(account_id: str, session=Session):
     if account['kind'] in CLOUDS:
         projects = [public_project(row) for row in db.all('SELECT * FROM projects WHERE user_id = ?', user_id)]
         reports = db.all("SELECT r.project_id, r.at, r.data FROM reports r JOIN projects p ON p.id = r.project_id WHERE p.user_id = ? AND r.event = 'access' ORDER BY r.at DESC LIMIT 50", user_id)
-        return cloud_access(public_account(account), projects, [{**json.loads(row['data']), 'projectId': row['project_id'], 'at': row['at']} for row in reports])
+        return cloud_access(public_account(account), projects, [{**report_data(row['data']), 'projectId': row['project_id'], 'at': row['at']} for row in reports])
     if account['kind'] in agent.LLM_KINDS:
         return agent.key_access(account['kind'])
     if account['kind'] == 'mcp':

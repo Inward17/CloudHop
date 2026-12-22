@@ -58,6 +58,8 @@ async def auth_callback(request: Request):
         return redirect(f"{public_url}/#/accounts?install={'updated' if existing else 'added'}", cleared)
 
     profile = await github_as_user(token, '/user')
+    if not isinstance(profile, dict) or not isinstance(profile.get('login'), str) or not isinstance(profile.get('id'), int):
+        raise RepoError(502, 'GitHub sent an answer Cloudhop does not understand. Try again in a few minutes.')
     if not allowed_login(env, profile['login'], profile.get('id')):
         return redirect(f'{public_url}/#/denied', cleared)
     user_id, is_new = upsert_github_user(profile)
