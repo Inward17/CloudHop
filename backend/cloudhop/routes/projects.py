@@ -326,7 +326,9 @@ async def connect_cloud(project_id: str, cloud: str, request: Request, session=S
         raise RepoError(400, 'Check the account details and region')
     row = get_row('projects', project_id, user_id)
     # The setup file trusts this repo's CI identity, which depends on the code host.
-    _adapter, _cred, info = await project_access(row)
+    adapter, cred, info = await project_access(row)
+    if cloud in ('aws', 'gcp') and hasattr(adapter, 'subject_prefix'):
+        info = {**info, 'subjectPrefix': await adapter.subject_prefix(cred, info['repo'])}
     try:
         trust = trust_for(row['provider'], info)
     except ValueError as error:

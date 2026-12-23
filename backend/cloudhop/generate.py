@@ -189,12 +189,13 @@ def cloud_config(cloud, data, repo):
 
 # Which CI identity the clouds trust. Each CI issues its own OIDC tokens; AWS and GCP accept a
 # token only from this repo (and branch or environment where the CI puts that in the token).
-SAFE = re.compile(r'^[\w.\-/{}:* ]+$', re.ASCII)
+SAFE = re.compile(r'^[\w.\-/{}:*@ ]+$', re.ASCII)
 
 
 def trust_for(provider, info):
     if provider == 'github':
-        subject = f"repo:{info['repo']}:environment:cloudhop"
+        # GitHub has two forms of this name; the route asks which one the repo uses (GitHub.subject_prefix).
+        subject = f"{info.get('subjectPrefix') or 'repo:' + info['repo']}:environment:cloudhop"
         trust = {'issuer': 'token.actions.githubusercontent.com', 'gcpIssuer': 'https://token.actions.githubusercontent.com', 'awsAudience': 'sts.amazonaws.com', 'gcpAudience': '', 'subject': subject, 'gcpCondition': f"assertion.sub == '{subject}'"}
     elif provider == 'gitlab':
         subject = f"project_path:{info['repo']}:ref_type:branch:ref:{info['defaultBranch']}"

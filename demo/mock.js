@@ -573,7 +573,7 @@ async function handle(method, path, query, body) {
     // Sample identifiers stand in for what the real backend reads from the code host.
     const [first, second] = item.repo.split('/');
     const info = {
-      github: { repo: item.repo },
+      github: { repo: item.repo, subjectPrefix: `repo:${first}@100001/${second}@200002` },
       gitlab: { repo: item.repo, defaultBranch: 'main' },
       bitbucket: { workspace: first, workspaceUuid: '{00000000-0000-4000-8000-000000000001}', repositoryUuid: '{00000000-0000-4000-8000-000000000002}' },
       azure: { organization: first, project: second ?? 'web', organizationId: '00000000-0000-4000-8000-000000000003' },

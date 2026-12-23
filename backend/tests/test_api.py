@@ -57,6 +57,7 @@ def github_routes(runs=()):
         'POST api.github.com/repos/acme/shop/pulls': {'html_url': 'https://github.com/acme/shop/pull/1'},
         'GET api.github.com/repos/acme/shop/actions/workflows/cloudhop.yml/runs': {'workflow_runs': list(runs)},
         'POST api.github.com/repos/acme/shop/actions/workflows/cloudhop.yml/dispatches': '',
+        'GET api.github.com/repos/acme/shop/actions/oidc/customization/sub': {'use_default': True, 'use_immutable_subject': True, 'sub_claim_prefix': 'repo:acme@11/shop@22'},
         'GET api.github.com/repos/acme/shop': {'default_branch': 'main'},
     }
 
@@ -104,7 +105,7 @@ def test_full_flow_account_project_cloud_install_run_report_and_metrics(client, 
     assert client.post('/api/projects', json={'accountId': code_account, 'repo': REPO}, headers=ORIGIN).status_code == 409
     connected = client.put(f'/api/projects/{project_id}/clouds/aws', json={'accountId': cloud['id']}, headers=ORIGIN).json()
     assert connected['bootstrapName'] == 'cloudhop-aws.yml'
-    assert "repo:acme/shop:environment:cloudhop" in connected['bootstrap']
+    assert "'repo:acme@11/shop@22:environment:cloudhop'" in connected['bootstrap'], 'the cloud trusts the name GitHub really sends'
     installed = client.post(f'/api/projects/{project_id}/install', headers=ORIGIN).json()
     assert installed == {'prUrl': 'https://github.com/acme/shop/pull/1', 'portability': 'auto', 'reachable': False}
     tree = hosts.json(lambda call: call['method'] == 'POST' and call['url'].endswith('/git/trees'))
