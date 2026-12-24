@@ -16,6 +16,7 @@ const POCKETBASE = keep('PocketBase', 'Keeps calling your PocketBase server, whi
 const NODE_DEPS = {
   next: web('Next.js'), nuxt: web('Nuxt'), express: web('Express'), fastify: web('Fastify'),
   '@nestjs/core': web('NestJS'), hono: web('Hono'), koa: web('Koa'), '@remix-run/node': web('Remix'),
+  '@angular/core': stat('Angular'), '@vue/cli-service': stat('Vue CLI'),
   vite: stat('Vite'), astro: stat('Astro'), 'react-scripts': stat('Create React App'),
   pg: { datastore: 'postgres' }, postgres: { datastore: 'postgres' }, mysql: { datastore: 'mysql' },
   mysql2: { datastore: 'mysql' }, mongoose: { datastore: 'mongodb' }, mongodb: { datastore: 'mongodb' },
@@ -48,7 +49,7 @@ const NODE_DEPS = {
 };
 
 const PYTHON_DEPS = {
-  django: web('Django'), flask: web('Flask'), fastapi: web('FastAPI'),
+  django: web('Django'), flask: web('Flask'), fastapi: web('FastAPI'), streamlit: web('Streamlit'),
   psycopg: { datastore: 'postgres' }, psycopg2: { datastore: 'postgres' },
   'psycopg2-binary': { datastore: 'postgres' }, asyncpg: { datastore: 'postgres' },
   pymysql: { datastore: 'mysql' }, mysqlclient: { datastore: 'mysql' }, aiomysql: { datastore: 'mysql' },
@@ -78,21 +79,40 @@ const ENV_FILES = new Set(['.env.example', '.env.sample', '.env.template']); // 
 const COMPOSE_FILES = new Set(['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml']);
 
 export const MANIFESTS = new Set([
-  'package.json', 'requirements.txt', 'pyproject.toml', 'Dockerfile', 'Procfile',
+  'package.json', 'pnpm-workspace.yaml', 'requirements.txt', 'pyproject.toml', 'schema.prisma', 'Dockerfile', 'Procfile',
   ...ENV_FILES, ...COMPOSE_FILES, ...Object.keys(OTHER_RUNTIMES),
 ]);
 
-const SKIP = /(^|\/)(node_modules|vendor|dist|build|examples?|samples?|tests?|__tests__|fixtures|docs|\.github|\.cloudhop)\//;
+const SPLIT_REQUIREMENTS = /(^|\/)requirements\/(base|common|main|prod|production)\.txt$/;
+// Read only to find how a Python app starts, never to run it.
+const ENTRY_FILES = new Set(['main.py', 'app.py', 'server.py', 'manage.py', 'streamlit_app.py']);
+const MAX_ENTRY_FILES = 10;
+export const BUILT_IN = ['node', 'python', 'static']; // Runtimes generate.dockerfileFor can write a Dockerfile for.
+// Where each static framework's build puts the site. Angular's folder is named after the project, so it is looked up.
+export const STATIC_OUTPUT = { 'Create React App': 'build', SvelteKit: 'build', Angular: null };
+const PRISMA = { postgresql: 'postgres', postgres: 'postgres', mysql: 'mysql', mongodb: 'mongodb', sqlite: 'sqlite' };
+// Frameworks whose build output starts the same way in every project, for a package.json without a start script.
+const NODE_START = { 'Next.js': ['npx', 'next', 'start'], Nuxt: ['node', '.output/server/index.mjs'] };
+
+const SKIP = /(^|\/)(node_modules|vendor|dist|build|tests?|__tests__|fixtures|\.[^/]+)\//;
+const SIDE = /(^|\/)(examples?|samples?|docs)\//; // Skipped unless the repo has nothing else.
 export const MAX_FILES = 40; // Workers free plan allows 50 subrequests per request.
 const MAX_BYTES = 200_000;
 const SCHEMES = { 'postgres://': 'postgres', 'postgresql://': 'postgres', 'mysql://': 'mysql', 'mongodb://': 'mongodb', 'redis://': 'redis', 'rediss://': 'redis', 'mongodb+srv://': 'mongodb' };
 
-// Picks the manifest files worth reading, shallowest first, within the subrequest budget.
+// Picks the manifest files worth reading, shallowest first, within the subrequest budget. Then, for a Python app, the few
+// files that can hold its start, and for a repo with no manifest, the page of a plain HTML site.
 export function selectManifests(entries) {
-  const wanted = entries
-    .filter((entry) => (entry.size ?? 0) <= MAX_BYTES && !SKIP.test(entry.path) && MANIFESTS.has(entry.path.slice(entry.path.lastIndexOf('/') + 1)))
+  const small = entries
+    .filter((entry) => (entry.size ?? 0) <= MAX_BYTES && !SKIP.test(entry.path))
     .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
-  return { selected: wanted.slice(0, MAX_FILES), total: wanted.length };
+  const manifests = small.filter((entry) => MANIFESTS.has(baseName(entry.path)) || SPLIT_REQUIREMENTS.test(entry.path));
+  const main = manifests.filter((entry) => !SIDE.test(entry.path));
+  const wanted = main.length ? main : manifests;
+  let more = [];
+  if (wanted.some((entry) => /(\.txt|pyproject\.toml)$/.test(entry.path))) more = small.filter((entry) => ENTRY_FILES.has(baseName(entry.path))).slice(0, MAX_ENTRY_FILES);
+  else if (!wanted.length) more = small.filter((entry) => entry.path === 'index.html');
+  return { selected: [...wanted, ...more].slice(0, MAX_FILES), total: wanted.length };
 }
 
 const baseName = (path) => path.slice(path.lastIndexOf('/') + 1);
@@ -107,6 +127,54 @@ function lineOf(text, needle) {
 // A package.json section, or {} when it is missing or not an object (repo content is untrusted).
 const table = (obj, key) => (obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key]) ? obj[key] : {});
 
+// The first TCP port of the first EXPOSE that names one, also through a variable set in the same file. A web server image
+// that names none listens on its usual port.
+function dockerfilePort(text) {
+  const tokens = [...text.matchAll(/^[ \t]*EXPOSE[ \t]+([^\r\n]+)/gim)].flatMap(([, ports]) => ports.split('#')[0].split(/\s+/).filter(Boolean)).slice(0, 50);
+  for (let token of tokens) {
+    const variable = token.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([0-9]{1,5}))?\}|([A-Za-z_][A-Za-z0-9_]*))(?:\/tcp)?$/);
+    if (variable) {
+      const value = text.match(new RegExp(`^[ \\t]*(?:ENV|ARG)[ \\t][^\\r\\n]*?\\b${variable[1] ?? variable[3]}[= \\t]+["']?([0-9]{1,5})\\b`, 'm'));
+      token = value ? value[1] : variable[2] ?? '';
+    }
+    const port = Number(token.match(/^([0-9]{1,5})(?:\/tcp)?$/i)?.[1]);
+    if (port >= 1 && port <= 65535) return port;
+  }
+  const image = [...text.matchAll(/^[ \t]*FROM[ \t]+(?:--[^ \t\r\n]+[ \t]+)*([^ \t\r\n]+)/gim)].at(-1)?.[1].split('/').at(-1).split(/[:@]/)[0].toLowerCase();
+  return new Map([['nginx-unprivileged', 8080], ['nginx', 80], ['httpd', 80], ['caddy', 80]]).get(image) ?? null;
+}
+
+// The command that starts a Python web app, from its framework and entry file, or null. {port} is filled in later.
+function pythonStart(service, entries) {
+  const prefix = service.path === '.' ? '' : `${service.path}/`;
+  for (const { path, text } of entries) {
+    const relative = path.slice(prefix.length);
+    if (!path.startsWith(prefix) || !/^([A-Za-z0-9_]+\/)*[A-Za-z0-9_]+\.py$/.test(relative)) continue;
+    const folder = dirName(relative);
+    if (service.framework === 'Streamlit' && /^(import|from) streamlit\b/m.test(text)) {
+      return ['streamlit', 'run', relative, '--server.port', '{port}', '--server.address', '0.0.0.0'];
+    }
+    if (service.framework === 'Django' && baseName(relative) === 'manage.py') {
+      const settings = text.match(/DJANGO_SETTINGS_MODULE["'],\s*["']([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*?)\.settings/);
+      if (settings) return ['gunicorn', '--bind', '0.0.0.0:{port}', ...(folder === '.' ? [] : ['--chdir', folder]), `${settings[1]}.wsgi`];
+    }
+    const app = text.match(/^([A-Za-z0-9_]+)[ \t]*(?::[^=\r\n]+)?=[ \t]*(?:[A-Za-z0-9_]+\.)?(FastAPI|Flask)\(/m);
+    if (app && app[2] === service.framework) {
+      const inSrc = relative.startsWith('src/');
+      const target = `${(inSrc ? relative.slice(4) : relative).slice(0, -3).replaceAll('/', '.')}:${app[1]}`;
+      if (app[2] === 'FastAPI') return ['uvicorn', target, '--host', '0.0.0.0', '--port', '{port}', ...(inSrc ? ['--app-dir', 'src'] : [])];
+      return ['gunicorn', '--bind', '0.0.0.0:{port}', ...(inSrc ? ['--chdir', 'src'] : []), target];
+    }
+  }
+  return null;
+}
+
+// Whether Cloudhop knows how to start this service.
+export function starts(service) {
+  return Boolean(service.hasDockerfile || service.kind === 'static' || service.hasStart || service.start
+    || ['FastAPI', 'Flask', 'Django'].includes(service.framework) || !BUILT_IN.includes(service.runtime));
+}
+
 // Every finding keeps file and line so the user can check why it was detected.
 export function analyzeFiles(files) {
   const services = new Map();
@@ -115,10 +183,14 @@ export function analyzeFiles(files) {
   const workers = [];
   const envVars = new Set();
   const unknowns = [];
+  const entries = [];
+  const commands = new Map();
+  const roots = new Map();
+  const generated = new Set();
 
   const serviceAt = (dir) => {
     if (!services.has(dir)) {
-      services.set(dir, { path: dir, runtime: null, framework: null, kind: null, port: null, hasDockerfile: false, hasStart: false, evidence: [] });
+      services.set(dir, { path: dir, runtime: null, framework: null, kind: null, port: null, hasDockerfile: false, hasStart: false, start: null, requirements: null, workspace: null, evidence: [] });
     }
     return services.get(dir);
   };
@@ -144,7 +216,7 @@ export function analyzeFiles(files) {
 
   for (const { path, text } of files) {
     const name = baseName(path);
-    const dir = dirName(path);
+    let dir = dirName(path);
 
     if (name === 'package.json') {
       let pkg;
@@ -157,39 +229,68 @@ export function analyzeFiles(files) {
       if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) pkg = {};
       const prod = Object.keys(table(pkg, 'dependencies'));
       const dev = Object.keys(table(pkg, 'devDependencies'));
-      const hasStart = Boolean(table(pkg, 'scripts').start);
-      const isApp = hasStart || [...prod, ...dev].some((dep) => NODE_DEPS[dep]?.framework);
+      const all = [...prod, ...dev];
+      const { start } = table(pkg, 'scripts');
+      // A development server is not a way to run the app for its users.
+      const hasStart = typeof start === 'string' && start !== '' && !/\b(ng serve|vue-cli-service serve|expo start)\b/.test(start);
+      const manager = String(pkg.packageManager || '').split('@')[0];
+      if (Object.hasOwn(pkg, 'workspaces') || all.includes('turbo')) {
+        roots.set(dir, { manager: roots.get(dir)?.manager ?? (['pnpm', 'yarn'].includes(manager) ? manager : 'npm'), turbo: all.includes('turbo') });
+      }
+      const framework = all.some((dep) => Object.hasOwn(NODE_DEPS, dep) && NODE_DEPS[dep].framework);
+      if (!framework && (prod.includes('expo') || prod.includes('react-native'))) {
+        unknowns.push(`${dir}: a mobile app, which Cloudhop does not deploy`);
+        continue;
+      }
+      const isApp = hasStart || framework || all.includes('@sveltejs/kit');
       if (!isApp) continue; // Workspace root or shared library, not something that runs.
       const service = serviceAt(dir);
       service.runtime = 'node';
       service.hasStart = hasStart;
       for (const dep of prod) if (Object.hasOwn(NODE_DEPS, dep)) applyDep(NODE_DEPS[dep], dep, path, text, service, true);
       for (const dep of dev) if (Object.hasOwn(NODE_DEPS, dep)) applyDep(NODE_DEPS[dep], dep, path, text, service, false);
-    } else if (name === 'requirements.txt' || name === 'pyproject.toml') {
+      if (all.includes('@sveltejs/kit')) {
+        service.framework = 'SvelteKit';
+        service.kind = all.includes('@sveltejs/adapter-static') ? 'static' : 'web';
+        service.evidence.push({ file: path, line: lineOf(text, '@sveltejs/kit'), detail: '@sveltejs/kit' });
+        if (all.includes('@sveltejs/adapter-node')) service.start = ['node', 'build'];
+      }
+      service.start ??= NODE_START[service.framework] ?? null;
+    } else if (name === 'pnpm-workspace.yaml') {
+      roots.set(dir, { manager: 'pnpm', turbo: roots.get(dir)?.turbo ?? false });
+    } else if (ENTRY_FILES.has(name)) {
+      entries.push({ path, text });
+    } else if (name === 'schema.prisma') {
+      const source = text.match(/\bdatasource\s+[A-Za-z0-9_]+\s*\{[^}]{0,2000}?\bprovider\s*=\s*"([a-z]+)"/)?.[1];
+      if (source && Object.hasOwn(PRISMA, source)) addDatastore(PRISMA[source], { file: path, line: lineOf(text, `"${source}"`), detail: `provider ${source}` });
+    } else if (name === 'requirements.txt' || name === 'pyproject.toml' || SPLIT_REQUIREMENTS.test(path)) {
+      const split = name !== 'requirements.txt' && name !== 'pyproject.toml';
+      if (split) dir = dirName(dir);
       // Kept with its line: the file may spell it psycopg2_binary, so searching for the key would miss it.
       const deps = text.split('\n')
-        .map((line, index) => [line.match(/^\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)/)?.[1]?.toLowerCase().replace(/[-_.]+/g, '-'), index + 1])
+        .flatMap((line, index) => {
+          const inline = name === 'pyproject.toml' && line.match(/^\s*dependencies\s*=\s*\[(.*)/);
+          const names = inline ? [...inline[1].matchAll(/["']([A-Za-z0-9][A-Za-z0-9_.-]*)/g)].map((match) => match[1]) : [line.match(/^\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)/)?.[1]];
+          return names.map((found) => [found?.toLowerCase().replace(/[-_.]+/g, '-'), index + 1]);
+        })
         .filter(([dep]) => dep && Object.hasOwn(PYTHON_DEPS, dep));
       // A pyproject without a framework is usually a workspace root or library, not something that runs.
-      const isApp = name === 'requirements.txt' || services.has(dir) || deps.some(([dep]) => PYTHON_DEPS[dep].framework);
+      const isApp = name !== 'pyproject.toml' || services.has(dir) || deps.some(([dep]) => PYTHON_DEPS[dep].framework);
       if (!isApp) continue;
       const service = serviceAt(dir);
       service.runtime = 'python';
+      if (name === 'requirements.txt') service.requirements = name;
+      else if (split && service.requirements !== 'requirements.txt' && (!service.requirements || name.startsWith('prod'))) service.requirements = `requirements/${name}`;
       for (const [dep, line] of deps) applyDep(PYTHON_DEPS[dep], dep, path, text, service, true, line);
     } else if (name === 'Dockerfile') {
       const service = serviceAt(dir);
       service.hasDockerfile = true;
       service.runtime ??= 'container';
-      // The first TCP port of the first EXPOSE that has one; UDP ports and comments are skipped.
-      for (const [, ports] of text.matchAll(/^[ \t]*EXPOSE[ \t]+([^\r\n]+)/gim)) {
-        const port = ports.split('#')[0].split(/\s+/).filter((token) => /^\d{1,5}(?:\/tcp)?$/i.test(token))
-          .map((token) => Number(token.split('/')[0])).find((number) => number >= 1 && number <= 65535);
-        if (port) {
-          service.port = port;
-          break;
-        }
-      }
+      service.port = dockerfilePort(text);
+      if (text.startsWith('# Generated by Cloudhop')) generated.add(dir);
     } else if (name === 'Procfile') {
+      const command = text.match(/^web:[ \t]*([^\r\n]+)/m)?.[1];
+      if (command) commands.set(dir, command.trim());
       if (/^worker:/m.test(text)) workers.push({ path: dir, evidence: { file: path, line: lineOf(text, 'worker:'), detail: 'worker' } });
     } else if (COMPOSE_FILES.has(name)) {
       text.split('\n').forEach((line, index) => {
@@ -201,7 +302,8 @@ export function analyzeFiles(files) {
         const match = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*["']?([A-Za-z][A-Za-z0-9+.-]*:\/\/)?/);
         if (!match) return;
         envVars.add(match[1]); // Name only: values stay out of the map.
-        const scheme = SCHEMES[match[2]];
+        // "postgresql+asyncpg://" names the driver after the plus.
+        const scheme = SCHEMES[match[2]] ?? SCHEMES[(match[2] ?? '').replace(/\+[^:]*/, '')];
         if (scheme) addDatastore(scheme, { file: path, line: index + 1, detail: match[1] });
       });
     } else if (Object.hasOwn(OTHER_RUNTIMES, name)) {
@@ -210,18 +312,55 @@ export function analyzeFiles(files) {
     }
   }
 
-  const list = [...services.values()];
-  for (const service of list) service.kind ??= 'web';
+  if (services.size === 0 && files.some((file) => file.path === 'index.html')) {
+    Object.assign(serviceAt('.'), { runtime: 'static', framework: 'HTML', kind: 'static', evidence: [{ file: 'index.html', line: 1, detail: 'index.html' }] });
+  }
+  for (const service of services.values()) {
+    service.kind ??= 'web';
+    if (commands.has(service.path) && service.kind === 'web' && !service.hasDockerfile && !service.hasStart) {
+      service.start = ['sh', '-c', commands.get(service.path)];
+    } else if (service.runtime === 'python' && !service.hasDockerfile) {
+      service.start = pythonStart(service, entries);
+    }
+    // A Dockerfile Cloudhop wrote earlier still needs the whole repo to build.
+    const own = service.hasDockerfile && !generated.has(service.path);
+    if (service.runtime === 'node' && !own && service.path !== '.' && roots.has('.') && /^[A-Za-z0-9_./-]+$/.test(service.path)) service.workspace = roots.get('.');
+  }
+
+  // The start script of a workspace root starts the apps inside it, and Python files without a web framework (scripts,
+  // notebooks) are not an app: neither is a service of its own next to a real one.
+  const isSide = (service) => !service.hasDockerfile && !service.framework
+    && (roots.has(service.path) || (!starts(service) && service.runtime === 'python'));
+  const main = [...services.values()].filter((service) => !isSide(service));
+  const list = main.length ? main : [...services.values()];
+  for (const service of services.values()) {
+    if (!list.includes(service)) unknowns.push(`${service.path}: left out, because it is not a web app of its own`);
+  }
   if (list.length === 0) unknowns.push('No runnable service found. Is the app in a language other than Node or Python, or in an excluded folder?');
   for (const service of list) {
-    if (service.runtime !== 'node' && service.runtime !== 'python' && !service.hasDockerfile) {
+    if (!BUILT_IN.includes(service.runtime) && !service.hasDockerfile) {
       unknowns.push(`${service.path}: ${service.runtime} has no built-in build support yet and no Dockerfile`);
     }
     if (service.kind === 'web' && !service.framework && !service.hasDockerfile) {
       unknowns.push(`${service.path}: no known framework found, so start command needs confirming`);
     }
+    if (service.framework === 'FastAPI' && !service.hasDockerfile && !service.start) unknowns.push(`${service.path}: no file that creates the FastAPI app was found, so main:app is assumed`);
+    if (service.hasDockerfile && !service.port) {
+      const port = service.kind === 'static' ? 80 : service.runtime === 'python' ? 8000 : 3000;
+      unknowns.push(`${service.path}: the Dockerfile names no port, so ${port} is assumed. Add an EXPOSE line if the app uses another`);
+    }
+  }
+  // SQLite, or a database named only in a compose file, next to a Postgres the code itself uses: a development tool.
+  const fromCode = (store) => store.evidence.some((item) => !String(item.detail).startsWith('image '));
+  const hasPostgres = datastores.has('postgres') && fromCode(datastores.get('postgres'));
+  for (const store of datastores.values()) {
+    store.local = hasPostgres && !['postgres', 'redis'].includes(store.kind) && (store.kind === 'sqlite' || !fromCode(store));
+    if (store.local) unknowns.push(`${store.kind}: looks like a development tool next to Postgres, so the server runs without it`);
   }
   if (bindings.has('AWS SDK') || bindings.has('AWS SDK v2')) unknowns.push('Generic AWS SDK found. Source is not scanned yet, so which services it calls is unknown.');
+  for (const path of new Set(workers.map((worker) => worker.path))) {
+    unknowns.push(`${path}: background worker found. Cloudhop starts only the web process, so start the worker from it or run the worker elsewhere`);
+  }
   if (workers.length > 0 && !datastores.has('redis') && !datastores.has('rabbitmq')) unknowns.push('Background worker found, but its message broker was not detected.');
 
   return { services: list, datastores: [...datastores.values()], workers, bindings: [...bindings.values()], envVars: [...envVars], unknowns };

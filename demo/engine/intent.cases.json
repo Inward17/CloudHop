@@ -21,5 +21,22 @@
   ["switch to aws", "switch"],
   ["could you switch to aws", "switch"],
   ["update costs", "report"],
-  ["deploy", "deploy"]
+  ["deploy", "deploy"],
+  ["deploy to azure", null],
+  ["move app from gcp to azure", null],
+  ["update the readme", null],
+  ["write the release notes", null],
+  ["revert the last commit", null],
+  ["undo last deploy", null],
+  ["rollback to hetzner", null],
+  ["go back to aws", "rollback"],
+  ["redeploy", "deploy"],
+  ["push latest", "deploy"],
+  ["go live", "deploy"],
+  ["update the app", "deploy"],
+  ["update", "deploy"],
+  ["release", "deploy"],
+  ["switch to amazon web services", "switch"],
+  ["deploy to google cloud", "deploy"],
+  ["switch from gcp", null]
 ]

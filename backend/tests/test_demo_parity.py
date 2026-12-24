@@ -12,6 +12,7 @@ from cloudhop.generate import deploy_issues, install_files
 from cloudhop.plans import rank_plans
 from cloudhop.portability import portability_report
 from cloudhop.templates import TEMPLATES
+from test_detection import SHAPES
 
 ENGINE = Path(__file__).resolve().parents[2] / 'demo' / 'engine'
 TODAY = 1765000000000
@@ -59,6 +60,7 @@ CASES = [
     [{'path': 'package.json', 'text': json.dumps({'dependencies': {'express': '4', 'mongoose': '8', '@aws-sdk/client-dynamodb': '3', '@aws-sdk/client-kms': '3'}})}],
     [{'path': 'api/requirements.txt', 'text': 'django\npsycopg\n'}, {'path': 'web/package.json', 'text': json.dumps({'dependencies': {'vite': '5'}})},
      {'path': 'café app/package.json', 'text': json.dumps({'dependencies': {'next': '14'}})}, {'path': 'docker-compose.yml', 'text': 'services:\n  r:\n    image: redis\n'}],
+    *([{'path': path, 'text': text} for path, text in files.items()] for files in SHAPES.values()),
 ]
 
 

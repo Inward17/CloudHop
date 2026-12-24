@@ -34,7 +34,7 @@ BOTH = {'clouds': {'aws': AWS, 'gcp': GCP}, 'active': 'aws', 'previous': None, '
 def test_backend_gets_the_main_port_and_generated_compose_wires_data():
     assert [(service['name'], service['publicPort']) for service in app_services(MAP)] == [('app-api', 80), ('app-web', 8081)]
     compose = compose_for(MAP)
-    for expected in ['DATABASE_URL: postgres://app:${DB_PASSWORD}@db:5432/app', 'REDIS_URL', 'pg_isready', 'build: ./src/api', 'build: ./src/web']:
+    for expected in ['DATABASE_URL: postgresql://app:${DB_PASSWORD}@db:5432/app', 'REDIS_URL', 'pg_isready', 'build: ./src/api', 'build: ./src/web']:
         assert expected in compose
     assert 'IMAGE_PREFIX' not in compose, 'images are built on the VM, not pulled from a registry'
     # Only the HTTPS proxy publishes ports; apps are reached through it.
@@ -148,6 +148,12 @@ def test_cloud_input_rejects_anything_that_could_break_generated_files():
     assert not validate_cloud_input('aws', {'accountId': 123456789012, 'region': 'us-east-1'})
     assert not validate_cloud_input('gcp', {'projectId': '$(evil)', 'projectNumber': '1', 'region': 'us-central1'})
     assert not validate_cloud_input('azure', {})
+    for region in ('us-central1', 'us-central1-a', 'xx-nowhere-9', 'us-gov-west-1', 'cn-north-1'):
+        assert not validate_cloud_input('aws', {'accountId': '123456789012', 'region': region}), region
+    for region in ('us-east-1', 'us-central1-a', 'mars-west1'):
+        assert not validate_cloud_input('gcp', {'projectId': 'my-project', 'projectNumber': '123456', 'region': region}), region
+    for cloud, region in (('aws', 'ap-southeast-1'), ('aws', 'il-central-1'), ('gcp', 'northamerica-northeast1'), ('gcp', 'europe-west12')):
+        assert validate_cloud_input(cloud, {'accountId': '123456789012', 'projectId': 'my-project', 'projectNumber': '123456', 'region': region}), region
 
 
 def test_setup_files_are_filled_in_for_every_code_host_with_no_placeholders_left():

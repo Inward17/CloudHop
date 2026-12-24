@@ -556,6 +556,7 @@ COMMAND_WORDS = {
     'deploy', 'ship', 'launch', 'release', 'update', 'redeploy', 'switch', 'move', 'migrate', 'hop', 'roll', 'rollback', 'back', 'undo', 'revert',
     'destroy', 'delete', 'remove', 'tear', 'teardown', 'down', 'refresh', 'report', 'cost', 'costs', 'spend', 'credits', 'bill', 'check', 'verify',
     'test', 'plan', 'connection', 'access', 'aws', 'amazon', 'gcp', 'google', 'digitalocean', 'hetzner', 'hostinger',
+    'digital', 'ocean', 'web', 'services', 'go', 'live', 'push', 'latest',
     'please', 'now', 'to', 'on', 'from', 'the', 'it', 'app', 'my', 'this', 'again', 'a', 'cloud', 'server',
 }
 

@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from . import net
+from .analyze import STATIC_OUTPUT
 from .errors import RepoError
 
 # Where a site can run. "move_to" marks targets Cloudhop can create today; the rest are coming soon.
@@ -1499,10 +1500,10 @@ async def cloudflare_dns_plan(token, domain, records):
 
 def static_site_settings(service_map):
     """Build settings for a static site found in the repo (Vite, Astro, Create React App and the like), or None."""
-    site = next((service for service in service_map['services'] if service['kind'] == 'static'), None)
+    site = next((service for service in service_map['services'] if service['kind'] == 'static' and service['framework'] != 'HTML'), None)
     if not site:
         return None
-    return {'buildCommand': 'npm run build', 'outputDirectory': 'build' if site.get('framework') == 'Create React App' else 'dist',
+    return {'buildCommand': 'npm run build', 'outputDirectory': STATIC_OUTPUT.get(site.get('framework'), 'dist'),
             'rootDirectory': None if site['path'] == '.' else site['path'], 'framework': None}
 
 
