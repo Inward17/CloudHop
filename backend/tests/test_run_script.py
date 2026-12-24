@@ -3,12 +3,15 @@ record every call. Proves step order, secret handling and failure recovery witho
 import json
 import os
 import shutil
+import signal
 import subprocess
+import time
 
 import pytest
 
 from cloudhop.analyze import analyze_files
 from cloudhop.generate import cloud_config, install_files
+from cloudhop.templates import TEMPLATE_DIR
 
 BASH = shutil.which('bash')
 JQ_DIR = os.environ.get('CLOUDHOP_TEST_JQ_DIR', '')
@@ -164,8 +167,9 @@ def test_switch_that_fails_its_health_check_puts_the_app_back_on_the_old_cloud(s
     assert result['status'] != 0
     log = result['log']
     stop_old = at(log, ['aws ssm send-command', 'docker compose ps --services'])
-    stop_new = at(log, ['gcloud compute ssh', 'docker compose stop'], stop_old)
-    at(log, ['aws ssm send-command', 'docker compose up -d'], stop_new)
+    # The old app comes back first: a cancelled job can have only seconds left.
+    back = at(log, ['aws ssm send-command', 'docker compose up -d'], stop_old)
+    at(log, ['gcloud compute ssh', 'docker compose stop'], back)
     assert [report['event'] for report in result['reports']] == ['switch_failed']
     assert result['reports'][0]['cloud'] == 'aws'
 
@@ -188,8 +192,8 @@ def test_rollback_stops_the_current_cloud_and_starts_the_previous_one(setup):
 def test_rollback_that_fails_its_health_check_restarts_the_app_where_it_was(setup):
     result = run(setup(), 'run.sh', ['rollback', 'aws', 'gcp'], HEALTH_FAIL='203-0-113-10')
     assert result['status'] != 0
-    stop_new = at(result['log'], ['aws ssm send-command', 'docker compose ps --services'], at(result['log'], ['curl', 'http_code']))
-    at(result['log'], ['gcloud compute ssh', 'docker compose up -d'], stop_new)
+    back = at(result['log'], ['gcloud compute ssh', 'docker compose up -d'], at(result['log'], ['curl', 'http_code']))
+    at(result['log'], ['aws ssm send-command', 'docker compose ps --services'], back)
     assert not [report for report in result['reports'] if report['event'] == 'rolled_back']
 
 
@@ -285,3 +289,86 @@ def test_ci_sh_turns_a_non_github_ci_token_into_cloud_access_then_runs_the_actio
     assert missing['status'] != 0
     assert 'No OIDC token' in missing['output']
 
+
+def start_then_kill(case, kill_group):
+    """Runs a switch and stops it during the database copy: by a stop signal, or killed outright as a CI does."""
+    (case / 'stubs/aws').write_text((case / 'stubs/aws').read_text().replace('case "$*" in', 'case "$*" in\n  *send-command*pg_dump*) touch "$STUB_DIR/copying"; /bin/sleep 3; echo cmd-1 ;;', 1), newline='\n')
+    env = {**os.environ, 'PATH': os.pathsep.join([str(case / 'stubs'), PATH]), 'STUB_DIR': str(case), 'CLOUDHOP_RUN_ID': 'run-7', 'GITHUB_RUN_ID': '', 'GITHUB_SHA': ''}
+    process = subprocess.Popen([BASH, '.cloudhop/run.sh', 'switch', 'gcp', 'aws', 'req1'], cwd=case / 'repo', env=env, start_new_session=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 30
+    while not (case / 'copying').exists():
+        assert time.time() < deadline
+        time.sleep(0.05)
+    os.killpg(process.pid, signal.SIGKILL if kill_group else signal.SIGTERM)
+    process.wait(timeout=60)
+    return process.returncode
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='needs POSIX signals')
+def test_a_cancelled_switch_restarts_the_app_where_it_was(setup):
+    case = setup()
+    assert start_then_kill(case, kill_group=False) == 1
+    log = [line for line in (case / 'log').read_text().split('\n') if line]
+    at(log, ['aws ssm send-command', 'docker compose up -d'], at(log, ['aws ssm send-command', 'xargs -r docker compose stop']))
+    assert json.loads((case / 'reports').read_text().splitlines()[-1])['event'] == 'switch_failed'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='needs POSIX signals')
+def test_a_killed_switch_is_put_back_by_the_pipelines_last_step(setup):
+    case = setup()
+    start_then_kill(case, kill_group=True)
+    assert not (case / 'reports').exists()
+    before = len([line for line in (case / 'log').read_text().split('\n') if line])
+    recovered = run(case, 'run.sh', ['recover', 'gcp', 'aws', 'req1'])
+    assert recovered['status'] == 0, recovered['output']
+    up = at(recovered['log'], ['aws ssm send-command', 'docker compose up -d'], before)
+    at(recovered['log'], ['gcloud compute ssh', 'docker compose stop'], up)
+    assert [(report['event'], report['cloud'], report['requestId']) for report in recovered['reports']] == [('switch_failed', 'aws', 'req1')]
+    again = run(case, 'run.sh', ['recover', 'gcp', 'aws', 'req1'])
+    assert again['status'] == 0 and len(again['log']) == len(recovered['log']), 'nothing left to do'
+
+
+def test_recover_does_nothing_after_a_finished_or_already_restored_switch(setup):
+    for extra in ({}, {'HEALTH_FAIL': '203-0-113-20'}):
+        case = setup()
+        first = run(case, 'run.sh', ['switch', 'gcp', 'aws'], **extra)
+        assert len(first['reports']) == 1, first['output']
+        assert len(run(case, 'run.sh', ['recover', 'gcp', 'aws'])['log']) == len(first['log'])
+
+
+SETTINGS = {'PLAIN': 'hello', 'DOLLAR': 'pa$$w0rd$HOME', 'BRACES': 'a${X}b', 'HASH': 'secret #1', 'QUOTE': "it's $5 \"q\" \\n", 'SLASH': 'C:\\dir\\', 'BOTH': "'a\\$b\\"[1:], 'EQUALS': 'a=b==',
+            'URL': 'postgres://u:p$x@h/db?a=1&b=2', 'UNICODE': 'caf\u00e9'}
+
+
+def app_env(value):
+    script = (TEMPLATE_DIR / 'run.sh').read_text(encoding='utf-8')
+    function = script[script.index('app_env() {'):]
+    function = function[:function.index('\n}\n') + 3]
+    return subprocess.run([BASH, '-c', function + 'app_env'], env={**os.environ, 'CLOUDHOP_ENV': value}, capture_output=True, encoding='utf-8', check=True).stdout
+
+
+def test_app_settings_are_quoted_so_compose_keeps_them_as_typed():
+    lines = app_env('\n'.join(f'{name}={value}' for name, value in SETTINGS.items())).splitlines()
+    assert lines[1] == "DOLLAR='pa$$w0rd$HOME'" and lines[3] == "HASH='secret #1'"
+    assert lines[4] == r"""QUOTE="it's \$5 \"q\" \\n" """.strip()
+    # Already quoted values, comments and blank lines are the user's own; a line inside a quoted value is not a setting.
+    kept = '# note\n\nA="x $B"\nB=\'y\'\nKEY="-----BEGIN\nabc=$x\nEND"\nEMPTY='
+    assert app_env(kept).rstrip('\n') == kept
+    assert app_env('A=1\r\nKEY="a\nb=c"\nZ=$9').splitlines() == ["A='1'", 'KEY="a', 'b=c"', "Z='$9'"]
+
+
+@pytest.mark.skipif(not shutil.which('docker') or subprocess.run(['docker', 'compose', 'version'], capture_output=True).returncode != 0, reason='needs docker compose')
+def test_docker_compose_reads_the_quoted_settings_back_unchanged(tmp_path):
+    (tmp_path / '.env').write_text(app_env('\n'.join(f'{name}={value}' for name, value in SETTINGS.items())), encoding='utf-8', newline='\n')
+    (tmp_path / 'compose.yml').write_text('services: {app: {image: x, env_file: .env}}')
+    shown = subprocess.run(['docker', 'compose', 'config', '--format', 'json'], cwd=tmp_path, capture_output=True, encoding='utf-8')
+    assert shown.returncode == 0, shown.stderr
+    # config prints $ doubled, so its output can be used as a Compose file again.
+    assert {name: value.replace('$$', '$') for name, value in json.loads(shown.stdout)['services']['app']['environment'].items()} == SETTINGS
+
+
+def test_a_running_server_is_never_replaced_by_a_newer_image():
+    # Its disk holds the database. Both providers replace the server when these change.
+    assert 'ignore_changes = [ami, user_data]' in (TEMPLATE_DIR / 'aws.tf').read_text(encoding='utf-8')
+    assert 'ignore_changes = [boot_disk[0].initialize_params[0].image, metadata_startup_script]' in (TEMPLATE_DIR / 'gcp.tf').read_text(encoding='utf-8')

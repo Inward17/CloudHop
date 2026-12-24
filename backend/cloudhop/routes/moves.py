@@ -159,7 +159,7 @@ async def make_move_plan(row, user_id, target, account_id):
     latest = db.one('SELECT * FROM moves WHERE project_id = ? ORDER BY created_at DESC LIMIT 1', project_id)
     if latest and latest['status'] in ('running', 'waiting', 'failed'):
         to_name = hosting.PLATFORM_TARGETS.get(json.loads(latest['plan']).get('to'), {}).get('name', 'another platform')
-        raise RepoError(409, f'The move to {to_name} is not finished ({latest["status"]}). Continue it on the Hosting tab before planning another.')
+        raise RepoError(409, f'The move to {to_name} is not finished ({latest["status"]}). Continue or stop it on the Hosting tab before planning another.')
     if target not in hosting.PLATFORM_TARGETS or not hosting.PLATFORM_TARGETS[target]['move_to']:
         raise RepoError(400, 'Moving there is not available yet')
     if hosting.PLATFORM_TARGETS[target]['account'] is None:
@@ -240,6 +240,18 @@ def continue_move(project_id: str, move_id: str, background: BackgroundTasks, se
         raise RepoError(409, 'This move is not waiting for you')
     background.add_task(run_move, project_id, move_id)
     return {'started': True}
+
+
+@router.post('/api/projects/{project_id}/moves/{move_id}/stop')
+def stop_move(project_id: str, move_id: str, session=Session):
+    """Gives up on a move that waits or failed (its account may be gone, say), so another can be planned. Nothing is
+    deleted: the current site stays where it is, and anything already created on the new platform is the user's to remove."""
+    get_row('projects', project_id, session['user']['id'])
+    move = get_move(project_id, move_id)
+    if not db.run("UPDATE moves SET status = 'stopped' WHERE id = ? AND status IN ('waiting', 'failed')", move_id):
+        raise RepoError(409, 'Only a move that waits for you or failed can be stopped')
+    report(project_id, 'move_stopped', {'to': json.loads(move['plan'])['to'], 'by': session['user']['login']})
+    return {'stopped': True}
 
 
 async def run_move(project_id, move_id):

@@ -340,6 +340,7 @@ const EVENTS = {
   report_token_rotated: ['key', '', (event) => `${event.by} issued a new report token`],
   hosting_found: ['search', 'info', (event) => `Found it running on ${CLOUD_NAMES[event.platform] ?? event.platform} as ${event.name}`],
   move_started: ['swap', 'info', (event) => `${event.by} approved a move to ${CLOUD_NAMES[event.to] ?? event.to}`],
+  move_stopped: ['swap', 'warn', (event) => `${event.by} stopped the move to ${CLOUD_NAMES[event.to] ?? event.to}`],
   moved: ['swap', 'ok', (event) => `Moved to ${CLOUD_NAMES[event.to] ?? event.to}${event.from ? ` from ${CLOUD_NAMES[event.from] ?? event.from}` : ''}`],
   paused: ['clock', '', (event) => `${event.by} paused ${event.name} on ${CLOUD_NAMES[event.platform] ?? event.platform}`],
   requested: ['user', 'info', (event) => `${event.by} approved ${ACTION_NAMES[event.action] ?? event.action} on ${CLOUD_NAMES[event.cloud]}${event.source ? ` from ${CLOUD_NAMES[event.source]}` : ''}`],
@@ -1818,7 +1819,7 @@ async function renderSetup(data) {
             ? el('div', { className: 'stack tight' }, el('div', { className: 'secret-box' }, text('code', reportToken), copyButton(reportToken)), notice('Save this now. It is shown only once, and only its hash is stored.'))
             : text('p', 'Shown once when it was issued. Lets your pipeline report results back. Lost it? Regenerate a new one.', 'muted small')),
         el('div', { className: 'stack tight' }, text('code', 'CLOUDHOP_ENV'),
-          text('p', 'Your app settings, as NAME=value lines. DATABASE_URL and REDIS_URL are filled in for you.', 'muted small')),
+          text('p', 'Your app settings, as NAME=value lines. Values are used exactly as typed, including $ and #. DATABASE_URL and REDIS_URL are filled in for you.', 'muted small')),
         project.provider === 'github' ? notice('Optional but recommended: in Settings, then Environments, add required reviewers to the cloudhop environment. Every cloud action then needs a second approval in GitHub.', 'info')
           : project.provider === 'gitlab' ? notice('Clouds trust pipelines on your default branch only. Protect that branch so only maintainers can push to it.', 'info')
             : project.provider === 'azure' ? notice('Also create a service connection named cloudhop that uses workload identity federation, then add its id as pipeline variable CLOUDHOP_SERVICE_CONNECTION_ID.', 'info')
@@ -2040,7 +2041,15 @@ function progressView(project, move) {
       el('div', { className: 'row between' }, text('strong', item.title), item.comingSoon ? text('span', 'Coming soon', 'soon-badge') : pill(STEP_LABEL[state.status] ?? state.status, STEP_TONE[state.status])),
       state.detail ? text('p', state.detail, 'muted small') : null, ...extra);
   }));
-  return el('div', { className: 'stack' }, list);
+  if (!['waiting', 'failed'].includes(move.status)) return el('div', { className: 'stack' }, list);
+  const stop = el('button', { type: 'button', className: 'ghost small' }, 'Stop this move');
+  stop.onclick = action(stop, async () => {
+    const ok = await confirmDialog('Stop this move?', `Your current site stays live. Cloudhop deletes nothing: if a ${target.name} project was already created, remove it there.`, 'Stop the move');
+    if (!ok) return;
+    await api(`/projects/${project.id}/moves/${move.id}/stop`, { method: 'POST' });
+    await renderProject(project.id, 'hosting');
+  });
+  return el('div', { className: 'stack' }, list, el('div', {}, stop));
 }
 
 function moveCard(project, accounts, latest) {

@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from cloudhop import auth, db
+from cloudhop import auth, db, net
 from cloudhop.main import app
 from cloudhop.jobs import scheduled
 from cloudhop import web
@@ -639,3 +639,82 @@ def test_server_list_changes_made_while_a_request_waits_are_kept(client, fake_ho
                            headers={'Authorization': f"Bearer {created['reportToken']}"}).json()
     assert reported['applied'] is True
     assert servers() == ['gcp', 'hetzner'], 'the report wrote back the list it read before the approval'
+
+
+def live_project(client, fake_hosts, active='gcp', previous='aws'):
+    sign_in(client)
+    hosts = fake_hosts(github_routes())
+    account = client.post('/api/accounts', json={'kind': 'github_token', 'token': TOKEN}, headers=ORIGIN).json()['id']
+    created = client.post('/api/projects', json={'accountId': account, 'repo': REPO}, headers=ORIGIN).json()
+    db.run('UPDATE projects SET clouds = ?, active = ?, previous = ? WHERE id = ?', json.dumps({'aws': {}, 'gcp': {}, 'hetzner': {}}), active, previous, created['id'])
+    return created['id'], created['reportToken'], hosts
+
+
+def test_an_old_approval_cannot_act_on_where_the_app_used_to_run(client, fake_hosts, monkeypatch):
+    project, _token, hosts = live_project(client, fake_hosts)
+    run = lambda **body: client.post(f'/api/projects/{project}/run', json={'approved': True, **body}, headers=ORIGIN)  # noqa: E731
+    # The app already moved to GCP. Switching from AWS again would copy the old database over the live one.
+    stale = run(action='switch', cloud='gcp', source='aws')
+    assert stale.status_code == 409 and 'now runs on GCP, not AWS' in stale.json()['error']
+    assert run(action='rollback', cloud='gcp', source='aws').status_code == 409
+    assert 'no earlier version on Hetzner' in run(action='rollback', cloud='hetzner', source='gcp').json()['error']
+    assert 'switch to AWS instead' in run(action='deploy', cloud='aws').json()['error'], 'a deploy elsewhere would leave the live server untracked'
+    # The app moves while the approval waits for the code host.
+    original = web.project_access
+
+    async def moved_meanwhile(row):
+        db.run("UPDATE projects SET active = 'aws', previous = 'gcp' WHERE id = ?", row['id'])
+        return await original(row)
+    monkeypatch.setattr(project_routes, 'project_access', moved_meanwhile)
+    assert run(action='switch', cloud='hetzner', source='gcp').status_code == 409
+    assert not [call for call in hosts.calls if call['url'].endswith('/dispatches')] and not db.all('SELECT id FROM runs'), 'nothing started'
+    assert run(action='rollback', cloud='gcp', source='aws').status_code == 202, 'the real rollback still works'
+
+
+def test_nothing_deployed_yet_can_deploy_anywhere_but_not_switch(client, fake_hosts):
+    project, _token, _hosts = live_project(client, fake_hosts, active=None, previous=None)
+    run = lambda **body: client.post(f'/api/projects/{project}/run', json={'approved': True, **body}, headers=ORIGIN)  # noqa: E731
+    assert 'Deploy it first' in run(action='switch', cloud='gcp', source='aws').json()['error']
+    assert run(action='deploy', cloud='gcp').status_code == 202
+
+
+def test_a_report_interrupted_while_saving_can_be_sent_again(client, fake_hosts, monkeypatch):
+    project, token, _hosts = live_project(client, fake_hosts, active=None, previous=None)
+    body = {'event': 'deployed', 'cloud': 'aws', 'requestId': approved_run(project, 'deploy', 'aws'), 'url': f'https://{PUBLIC_HOST}'}
+    send = lambda: TestClient(app, raise_server_exceptions=False).post('/api/report', json=body, headers={'Authorization': f'Bearer {token}'})  # noqa: E731
+    with monkeypatch.context() as patch:
+        patch.setattr(project_routes, 'next_servers', lambda *_: 1 / 0)
+        assert send().status_code == 500
+    assert send().json() == {'ok': True, 'applied': True}
+    assert db.one('SELECT active FROM projects')['active'] == 'aws'
+    assert send().json()['applied'] is False, 'only once'
+
+
+def test_two_clouds_connected_at_the_same_moment_are_both_kept(client, fake_hosts):
+    project, _token, hosts = live_project(client, fake_hosts)
+    db.run("UPDATE projects SET clouds = '{}'")
+
+    async def slow(request):
+        await asyncio.sleep(0.05)
+        return hosts.handler(request)
+    net.use(httpx.MockTransport(slow))
+    bodies = {'hetzner': {'region': 'fsn1'}, 'digitalocean': {'region': 'fra1'}}
+
+    async def both():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost:5173', cookies=dict(client.cookies), headers=ORIGIN) as browser:
+            return await asyncio.gather(*(browser.put(f'/api/projects/{project}/clouds/{cloud}', json=body) for cloud, body in bodies.items()))
+    assert [response.status_code for response in asyncio.run(both())] == [200, 200]
+    assert set(json.loads(db.one('SELECT clouds FROM projects')['clouds'])) == set(bodies)
+
+
+def test_a_move_that_cannot_continue_can_be_stopped(client, fake_hosts):
+    project, _token, _hosts = live_project(client, fake_hosts)
+    db.run("INSERT INTO moves (id, project_id, created_at, status, plan, state) VALUES ('m1', ?, 1, 'running', ?, '{}')", project, json.dumps({'to': 'vercel', 'accountId': 'deleted'}))
+    stop = lambda: client.post(f'/api/projects/{project}/moves/m1/stop', headers=ORIGIN).status_code  # noqa: E731
+    plan = lambda: client.post(f'/api/projects/{project}/moves', json={'to': 'github_pages'}, headers=ORIGIN)  # noqa: E731
+    assert stop() == 409, 'a step is running'
+    db.run("UPDATE moves SET status = 'failed'")
+    assert plan().status_code == 409
+    assert stop() == 200 and stop() == 409
+    assert plan().status_code == 201
+    assert client.post(f'/api/projects/{project}/moves/m1/continue', headers=ORIGIN).status_code == 409, 'a stopped move stays stopped'

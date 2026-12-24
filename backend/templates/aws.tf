@@ -134,6 +134,11 @@ resource "aws_instance" "vm" {
     touch /opt/cloudhop/ready
   EOT
   tags = { Name = "${var.name}-vm" }
+  # The database is on this server's disk. A newer Amazon image, or a changed setup script, must never replace a
+  # server that is already running; both apply only when a server is first created.
+  lifecycle {
+    ignore_changes = [ami, user_data]
+  }
 }
 
 resource "aws_eip" "vm" {
