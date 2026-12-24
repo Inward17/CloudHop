@@ -254,3 +254,9 @@ def test_the_daily_refresh_does_not_pile_up_behind_one_waiting_for_a_reviewer(sh
     hosts = shop.host(runs=[workflow_run('waiting', 'cloudhop report aws')])
     asyncio.run(jobs.scheduled())
     assert not any('dispatches' in call['url'] for call in hosts.calls)
+
+
+def test_a_hosting_platform_is_never_counted_as_a_server():
+    from cloudhop.routes.projects import billed_servers
+    row = {'id': 'none', 'servers': None, 'created_at': 9e15, 'active': 'vercel', 'previous': 'aws'}
+    assert billed_servers(row) == ['aws']

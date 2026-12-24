@@ -18,7 +18,11 @@ const toast = {
   get textContent() { return this.children.map((child) => child.text ?? '').join(''); },
 };
 const timers = [];
+const page = { appended: 0, append(node) { this.appended += 1; assert.equal(node, toast); } };
+const dialog = { ...page };
+let open = null;
 const context = {
+  document: { body: page, querySelector: () => open },
   toast, toastTimer: null,
   clearTimeout() {}, setTimeout(fn) { timers.push(fn); return timers.length; },
   text: (tag, value) => ({ tag, text: value }),
@@ -41,6 +45,10 @@ assert.equal(timers.length, 1, 'errors stay until dismissed');
 toast.children[1].onclick();
 assert.equal(toast.hidden, true);
 
+open = dialog;
+showToast('Wrong name.');
+assert.equal(dialog.appended, 1, 'a note about an open dialog shows inside it, not behind it');
+open = null;
 showToast(null);
 assert.equal(toast.hidden, true);
 console.log('toast tests passed');

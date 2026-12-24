@@ -270,7 +270,7 @@ async def delete_project(project_id: str, request: Request, session=Session):
     servers = billed_servers(row)
     if servers and body.get('leaveServers') is not True:
         names = ', '.join(CLOUD_TITLES[cloud] for cloud in servers)
-        raise RepoError(409, f'This project still has a server on {names}, which keeps billing. Remove it on the Infrastructure tab first, or say that you will remove it in the cloud yourself.')
+        raise RepoError(409, f'This project still has a server on {names}, which keeps billing. Remove it under Danger zone first, or say that you will remove it in the cloud yourself.')
     db.batch([
         ('DELETE FROM project_secrets WHERE project_id = ?', (row['id'],)),
         ('DELETE FROM moves WHERE project_id = ?', (row['id'],)),
@@ -602,7 +602,7 @@ def billed_servers(row):
         return json.loads(row['servers'])
     if row['created_at'] < now_ms() - REPORT_DAYS * DAY:
         return None
-    servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud})
+    servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud in CLOUD_TITLES})  # Not a hosting platform.
     for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(SERVER_EVENTS))}) ORDER BY at, id",
                          row['id'], *SERVER_EVENTS):
         servers = next_servers(servers, {**report_data(report['data']), 'event': report['event']})

@@ -190,7 +190,7 @@ async def make_move_plan(row, user_id, target, account_id):
     if row['active'] in CLOUD_TITLES:
         cloud = CLOUD_TITLES[row['active']]
         plan['warnings'].insert(0, f'The app runs on a server on {cloud} today. Only the site is moved: the server and its database stay on {cloud}, '
-                                   'running and billing, until you remove them on the Infrastructure tab.')
+                                   'running and billing, until you remove them under Danger zone.')
     move_id = str(uuid.uuid4())
     db.batch([
         # Only the newest plan can be approved: an older one, still shown nowhere, would start a second move.
