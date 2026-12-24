@@ -41,7 +41,8 @@ case "$*" in
     elif [ -n "${REMOTE_FAIL:-}" ] && grep -q -- "$REMOTE_FAIL" "$STUB_DIR/last-remote"; then echo Failed; else echo Success; fi ;;
   *StandardOutputContent*) grep -q moved: "$STUB_DIR/last-remote" && echo "${APP_STATE:-running}"
     grep -q 'echo kept' "$STUB_DIR/last-remote" && echo "${KEPT_RELEASE:-}"
-    grep -q cpuLoadPercent "$STUB_DIR/last-remote" && echo '{"cpuLoadPercent":12.5,"memoryPercent":40,"diskPercent":20}' ;;
+    grep -q cpuLoadPercent "$STUB_DIR/last-remote" && echo '{"cpuLoadPercent":12.5,"memoryPercent":40,"diskPercent":20}'
+    echo ;;  # The real AWS CLI prints a blank line after the output.
   *StandardErrorContent*) echo "remote command failed" ;;
   *"ce get-cost-and-usage"*) echo '{"Amount": "4.20", "Unit": "USD"}' ;;
   *"billing get-credits"*) echo '[{"amount":"100.00","ends":1}]' ;;

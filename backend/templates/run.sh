@@ -706,8 +706,9 @@ do_rollback() {
 }
 
 collect_resources() {
-  # Load as a share of CPU cores, memory and disk use on the VM. Shown on the Metrics tab.
-  remote "$1" 'echo "{\"cpuLoadPercent\":$(awk -v n="$(nproc)" "{printf \"%.1f\", \$1/n*100}" /proc/loadavg),\"memoryPercent\":$(free | awk "/Mem:/{printf \"%.1f\", \$3/\$2*100}"),\"diskPercent\":$(df / --output=pcent | tail -1 | tr -dc 0-9)}"' | tail -1
+  # Load as a share of CPU cores, memory and disk use on the VM. Shown on the Metrics tab. Only the line with the numbers
+  # is kept: AWS adds a blank line after a command's output.
+  remote "$1" 'echo "{\"cpuLoadPercent\":$(awk -v n="$(nproc)" "{printf \"%.1f\", \$1/n*100}" /proc/loadavg),\"memoryPercent\":$(free | awk "/Mem:/{printf \"%.1f\", \$3/\$2*100}"),\"diskPercent\":$(df / --output=pcent | tail -1 | tr -dc 0-9)}"' | grep '^{' | tail -1
 }
 
 do_report() {
