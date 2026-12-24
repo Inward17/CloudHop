@@ -64,7 +64,7 @@ jobs:
           export CLOUDHOP_REQUEST
           bash .cloudhop/ci.sh
         displayName: Restart the app if a switch was cut short
-        condition: or(failure(), canceled())
+        condition: or(failed(), canceled())
         env:
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
           CLOUDHOP_ENV: $(CLOUDHOP_ENV)
