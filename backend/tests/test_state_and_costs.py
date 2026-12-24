@@ -210,6 +210,22 @@ def test_a_paused_site_is_not_an_outage(shop):
     assert check() == (1, None), 'resumed on the platform: checks count again'
 
 
+def test_a_pause_saved_during_a_health_check_is_kept(shop, monkeypatch):
+    shop.live('netlify', None, [])
+    site = {'platform': 'netlify', 'accountId': 'x', 'id': 's1', 'paused': True, 'pausedAt': now_ms() - 2 * 3600_000}
+    db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps({'current': site}), shop.id)
+    again = now_ms()
+
+    async def answers_while_paused_again(*_, **__):
+        db.run("UPDATE projects SET hosting = json_set(hosting, '$.current.pausedAt', ?) WHERE id = ?", again, shop.id)
+        return httpx.Response(200)
+    monkeypatch.setattr(web.net, 'public_get', answers_while_paused_again)
+    asyncio.run(web.check_site(db.one('SELECT * FROM projects WHERE id = ?', shop.id)))
+    current = json.loads(db.one('SELECT hosting FROM projects WHERE id = ?', shop.id)['hosting'])['current']
+    assert (current['paused'], current['pausedAt']) == (True, again)
+    assert db.one('SELECT COUNT(*) AS n FROM checks')['n'] == 0
+
+
 def test_removing_an_account_a_live_site_uses_asks_first(client, shop):  # noqa: F811
     db.run("INSERT INTO accounts (id, user_id, kind, label, data, created_at) SELECT 'nf', user_id, 'netlify', 'Sites', '{}', 1 FROM projects WHERE id = ?", shop.id)
     db.run('UPDATE projects SET hosting = ? WHERE id = ?', json.dumps({'current': {'platform': 'netlify', 'accountId': 'nf', 'id': 's1', 'name': 'shop'}}), shop.id)

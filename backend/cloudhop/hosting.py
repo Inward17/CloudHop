@@ -1503,7 +1503,12 @@ def static_site_settings(service_map):
     site = next((service for service in service_map['services'] if service['kind'] == 'static' and service['framework'] != 'HTML'), None)
     if not site:
         return None
-    return {'buildCommand': 'npm run build', 'outputDirectory': STATIC_OUTPUT.get(site.get('framework'), 'dist'),
+    output, after = STATIC_OUTPUT.get(site.get('framework'), 'dist'), None
+    if not output:
+        # Angular builds into dist/<project>/browser, so the build copies the folder with the page to a known place.
+        output = 'cloudhop-site'
+        after = f'cp -r "$(dirname "$(find dist -name index.html | head -1)")" {output}'
+    return {'buildCommand': 'npm run build', 'outputDirectory': output, 'afterBuild': after,
             'rootDirectory': None if site['path'] == '.' else site['path'], 'framework': None}
 
 
@@ -1540,6 +1545,8 @@ def move_plan(repo, source, target_platform, stored_secret_names, detected=None,
         filled.append('rootDirectory')
     for key in filled:
         settings[key] = detected[key]
+    if 'outputDirectory' in filled and detected.get('afterBuild'):
+        settings['buildCommand'] += f" && {detected['afterBuild']}"
     if filled:
         where = f" in {settings['rootDirectory']}/" if settings.get('rootDirectory') else ''
         reason = 'No current site to copy from' if not source else 'The current site leaves these to its framework'

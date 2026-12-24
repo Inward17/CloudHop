@@ -252,7 +252,12 @@ async def check_site(project):
         # after pausing, the answer can still come from a cache.
         if not ok or now_ms() - (site.get('pausedAt') or 0) < HOUR:
             return
-        db.run("UPDATE projects SET hosting = json_remove(hosting, '$.current.paused', '$.current.pausedAt') WHERE id = ?", project['id'])
+        # Only the pause this check started with: a newer one, or a move, may have been saved while it waited.
+        cleared = db.run("UPDATE projects SET hosting = json_remove(hosting, '$.current.paused', '$.current.pausedAt') WHERE id = ? "
+                         "AND json_extract(hosting, '$.current.pausedAt') IS ? AND json_extract(hosting, '$.current.id') IS ?",
+                         project['id'], site.get('pausedAt'), site.get('id'))
+        if not cleared:
+            return
     db.run('INSERT INTO checks (project_id, at, ok, status, ms) VALUES (?, ?, ?, ?, ?)', project['id'], now_ms(), ok, code, now_ms() - started if ok else None)
     note_outage(project, code)
 

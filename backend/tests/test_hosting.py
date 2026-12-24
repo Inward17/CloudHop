@@ -1,6 +1,8 @@
 """Platform projects: find where a site runs, plan a move, run it, and stop for the user where needed.
 Vercel and Cloudflare are fakes here; the request shapes follow their REST API docs."""
 import json
+import shutil
+import subprocess
 
 import httpx
 import pytest
@@ -643,6 +645,31 @@ def test_build_settings_written_into_workflows_cannot_carry_extra_yaml():
     fine = {'platform': 'vercel', 'name': 'shop', 'url': 'https://shop.vercel.app', 'variables': [],
             'settings': {'rootDirectory': 'apps/web', 'outputDirectory': 'dist', 'buildCommand': 'npm run build -- --mode=prod'}}
     assert hosting.move_plan(REPO, fine, 'github_pages', set())['settings']['rootDirectory'] == 'apps/web'
+
+
+@pytest.mark.parametrize('version', ['shop/browser', 'shop', ''])
+@pytest.mark.parametrize('own_command', [None, 'npm run build:prod'])
+def test_an_angular_move_publishes_the_folder_with_the_page(tmp_path, version, own_command):
+    from cloudhop.analyze import analyze_files
+    detected = hosting.static_site_settings(analyze_files([{'path': 'package.json', 'text': '{"dependencies": {"@angular/core": "19"}}'}]))
+    source = own_command and {'platform': 'vercel', 'name': 'shop', 'url': None, 'variables': [], 'settings': {'buildCommand': own_command}}
+    plan = hosting.move_plan(REPO, source, 'render', set(), detected)
+    build, output = plan['settings']['buildCommand'], plan['settings']['outputDirectory']
+    assert build.startswith(f"{own_command or 'npm run build'} && ") and output != 'dist' and 'afterBuild' not in plan['settings']
+    bash = shutil.which('bash')
+    if not bash or 'system32' in bash.lower():
+        pytest.skip('needs bash')
+    (tmp_path / 'dist' / version).mkdir(parents=True)
+    (tmp_path / 'dist' / version / 'index.html').write_text('shop')
+    subprocess.run([bash, '-c', build.split(' && ', 1)[1]], cwd=tmp_path, check=True)
+    assert (tmp_path / output / 'index.html').read_text() == 'shop'
+
+
+def test_a_known_output_folder_is_left_alone():
+    from cloudhop.analyze import analyze_files
+    detected = hosting.static_site_settings(analyze_files([{'path': 'package.json', 'text': '{"dependencies": {"@angular/core": "19"}}'}]))
+    source = {'platform': 'vercel', 'name': 'shop', 'url': None, 'variables': [], 'settings': {'outputDirectory': 'dist/shop/browser'}}
+    assert hosting.move_plan(REPO, source, 'render', set(), detected)['settings'] == {'outputDirectory': 'dist/shop/browser', 'buildCommand': 'npm run build'}
 
 
 def test_a_move_still_reads_secrets_saved_before_the_key_was_rotated(client, fake_hosts, monkeypatch):
