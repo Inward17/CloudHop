@@ -13,6 +13,11 @@ Code hosts, clouds and hosting platforms, and how each one is connected.
 
 Every host gets the same `.cloudhop/run.sh`. GitHub uses its own workflow; GitLab, Bitbucket and Azure DevOps run `.cloudhop/ci.sh`, which installs the tools and exchanges the CI's OIDC token for short-lived cloud access. Cloudhop never overwrites an existing `.gitlab-ci.yml` or `bitbucket-pipelines.yml`: the change request says what to add instead.
 
+GitHub names a repo to AWS and GCP in one of two ways: `repo:owner/name`, or `repo:owner@ID/name@ID` for repos created, renamed or transferred after 15 July 2026. Cloudhop asks GitHub which one the repo uses when you connect the cloud. If you connected a newer repo before Cloudhop did this, or you rename or transfer a repo later, the cloud refuses its runs. Connect the cloud again, then:
+
+- **AWS:** update the CloudFormation stack with the new setup file.
+- **GCP:** the setup script does not run twice. Copy the `--attribute-condition` line from the new one into `gcloud iam workload-identity-pools providers update-oidc ci --project PROJECT --location global --workload-identity-pool POOL --attribute-condition "..."`, where `POOL` is the script's `POOL` value.
+
 Images are built on the server from the deployed commit, so no container registry or registry token is needed on any host.
 
 Azure DevOps needs one manual step per project: create a service connection named `cloudhop` that uses workload identity federation, and add its id as pipeline variable `CLOUDHOP_SERVICE_CONNECTION_ID`. The cloud setup file assumes the token issuer is `vstoken.dev.azure.com/<organization id>`; check it against the first pipeline run.

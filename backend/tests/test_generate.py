@@ -84,6 +84,8 @@ def test_each_code_host_gets_its_own_ci_file_and_never_overwrites_an_existing_on
 
 def test_clouds_trust_only_the_right_ci_identity_for_each_code_host():
     assert trust_for('github', {'repo': 'o/r'})['subject'] == 'repo:o/r:environment:cloudhop'
+    newer = trust_for('github', {'repo': 'o/r', 'subjectPrefix': 'repo:o@1/r@2'})
+    assert newer['subject'] == 'repo:o@1/r@2:environment:cloudhop' and newer['gcpCondition'] == "assertion.sub == 'repo:o@1/r@2:environment:cloudhop'"
     gitlab = trust_for('gitlab', {'repo': 'g/sub/p', 'defaultBranch': 'main'})
     assert gitlab['subject'] == 'project_path:g/sub/p:ref_type:branch:ref:main'
     assert gitlab['awsAudience'] == 'https://gitlab.com'
