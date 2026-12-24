@@ -2,6 +2,7 @@
 record every call. Proves step order, secret handling and failure recovery without a cloud account."""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -56,6 +57,7 @@ case "$*" in
   *"compute ssh"*)
     if [ -n "${REMOTE_FAIL:-}" ] && printf '%s' "$*" | grep -q -- "$REMOTE_FAIL"; then exit 1; fi
     case "$*" in *moved:*) echo "${APP_STATE_GCP:-empty}" ;; *cpuLoadPercent*) echo '{"cpuLoadPercent":5,"memoryPercent":30,"diskPercent":10}' ;; esac ;;
+  *"instances describe"*) echo "${GCP_STATUS:-RUNNING}" ;;
   *"auth print-access-token"*) echo gcp-access-token ;;
 esac
 exit 0
@@ -377,6 +379,33 @@ def test_a_running_server_is_never_replaced_by_a_newer_image():
     # Its disk holds the database. Both providers replace the server when these change.
     assert 'ignore_changes = [ami, user_data]' in (TEMPLATE_DIR / 'aws.tf').read_text(encoding='utf-8')
     assert 'ignore_changes = [boot_disk[0].initialize_params[0].image, metadata_startup_script]' in (TEMPLATE_DIR / 'gcp.tf').read_text(encoding='utf-8')
+
+
+def test_a_server_stopped_by_hand_is_started_again(setup):
+    aws = (TEMPLATE_DIR / 'aws.tf').read_text(encoding='utf-8')
+    assert re.search(r'resource "aws_ec2_instance_state" "vm" \{\n\s+instance_id = aws_instance\.vm\.id\n\s+state\s+= "running"\n\}', aws)
+    stopped = run(setup(), 'run.sh', ['deploy', 'gcp'], GCP_STATUS='TERMINATED')
+    assert stopped['status'] == 0, stopped['output']
+    start = at(stopped['log'], ['gcloud compute instances start', '-vm --zone us-central1-a --project acme-shop'], at(stopped['log'], ['tofu', 'infra/gcp', 'apply']))
+    at(stopped['log'], ['gcloud compute ssh', 'test -f /opt/cloudhop/ready'], start)
+    running = run(setup(), 'run.sh', ['deploy', 'gcp'])
+    assert running['status'] == 0 and not any('instances start' in line for line in running['log'])
+
+
+@pytest.mark.parametrize('shown, upgrades', [
+    ('github.com/docker/buildx 0.12.2-m.2 e9943654268c252e90db95362d82b047b5b1c66d', True),  # Amazon Linux
+    ('github.com/docker/buildx v0.12.1 30feaa1a915b869ebc2eea6328624b49facd4bfb', True),
+    ('github.com/docker/buildx v0.17.0 abc1.2', False),
+    ('github.com/docker/buildx 0.39.1 abc', False),
+    ('', False),
+])
+def test_an_old_image_builder_is_replaced_however_its_version_is_written(tmp_path, shown, upgrades):
+    text = (TEMPLATE_DIR / 'run.sh').read_text(encoding='utf-8')
+    script = re.search(r"^NEW_BUILDER='(.*?)'$", text, re.S | re.M).group(1)
+    # Only the decision runs here: the download is a stand-in that says it was asked for, then stops.
+    stubs = f"docker() {{ echo '{shown}'; }}; uname() {{ echo x86_64; }}; curl() {{ echo upgrade; return 1; }}\n"
+    result = subprocess.run([BASH, '-c', stubs + script], cwd=tmp_path, capture_output=True, text=True)
+    assert ('upgrade' in result.stdout) is upgrades, result.stdout + result.stderr
 
 
 def test_a_result_cloudhop_did_not_record_fails_the_run(setup):

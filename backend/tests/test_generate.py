@@ -376,6 +376,14 @@ def test_the_aws_role_cannot_tag_other_servers_into_its_project_or_copy_their_di
     assert copies and all(f"'ec2:{action}'" in copies.group(1) for action in ('CreateSnapshot', 'ModifySnapshotAttribute', 'CreateImage'))
 
 
+def test_the_aws_role_can_let_go_of_its_own_address_so_destroy_finishes():
+    text = bootstrap_for('aws', 'me/app', {'accountId': '111122223333', 'region': 'us-east-1'}, trust_for('github', {'repo': 'me/app'}))
+    # AWS checks the server's network interface too, which has no tag, so this rule names only the address.
+    assert text.count('ec2:DisassociateAddress') == 1
+    assert re.search(r"- Effect: Deny\n\s+Action: ec2:DisassociateAddress\n\s+Resource: arn:aws:ec2:\*:\*:elastic-ip/\*\n\s+Condition:\n\s+StringNotEquals:\n"
+                     r"\s+'aws:ResourceTag/cloudhop-project': 'cloudhop-[\w-]+'\n", text)
+
+
 def test_ssh_cloud_secrets_go_into_the_protected_environment_on_github():
     from cloudhop.generate import ssh_setup
     from cloudhop.web import install_description

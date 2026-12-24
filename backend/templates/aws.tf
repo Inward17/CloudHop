@@ -141,6 +141,12 @@ resource "aws_instance" "vm" {
   }
 }
 
+# Starts the server again when someone stopped it by hand.
+resource "aws_ec2_instance_state" "vm" {
+  instance_id = aws_instance.vm.id
+  state       = "running"
+}
+
 resource "aws_eip" "vm" {
   instance = aws_instance.vm.id
   domain   = "vpc"

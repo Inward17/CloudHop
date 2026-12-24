@@ -429,7 +429,8 @@ source_archive() {
 }
 
 # Compose needs a newer image builder than the one Amazon Linux installs with Docker. Checked against its published hash.
-NEW_BUILDER='v="$(docker buildx version 2>/dev/null | grep -oE "v[0-9]+[.][0-9]+" | head -1 | tr -d v)"
+# Docker's own builds print their version as "v0.39.1", Amazon's as "0.12.2-m.2".
+NEW_BUILDER='v="$(docker buildx version 2>/dev/null | grep -oE "[ v][0-9]+[.][0-9]+" | head -1 | tr -d " v")"
 if [ -n "$v" ] && [ "$(uname -m)" = x86_64 ] && [ "$(printf "%s\n0.17\n" "$v" | sort -V | head -1)" != 0.17 ]; then
   curl -fsSL https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64 -o /tmp/docker-buildx \
     && echo "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4  /tmp/docker-buildx" | sha256sum -c - \
@@ -551,7 +552,15 @@ provision() {
   if over_ssh "$1"; then provision_ssh "$1"; return; fi
   tf_init "$1"
   tf "$1" apply -auto-approve -input=false
+  [ "$1" != gcp ] || start_gcp_server
   wait_ready "$1"
+}
+
+# Starts the server again when someone stopped it by hand. On AWS, aws.tf does this. The Google provider would also try to
+# start a server that already runs, so the state is looked up first.
+start_gcp_server() {
+  local vm=("$NAME-vm" --zone "$(out gcp zone)" --project "$(cfg .clouds.gcp.projectId)")
+  [ "$(gcloud compute instances describe "${vm[@]}" --format='value(status)')" != TERMINATED ] || gcloud compute instances start "${vm[@]}"
 }
 
 # Both run on the server. The file's first line holds the Postgres roles (access rules can name them), the rest the dump.
