@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Request
 from .. import db
 from ..analyze import analyze_files
 from ..errors import RepoError
+from ..generate import CLOUD_TITLES
 from .. import hosting
 from ..providers import read_manifests
 from ..store import decrypt_with_env, encrypt, random_token
@@ -186,6 +187,10 @@ async def make_move_plan(row, user_id, target, account_id):
     except Exception:  # noqa: BLE001 - best effort: without it the plan says it found no build settings
         log.warning('could not read the repo for %s', row['repo'], exc_info=True)
     plan = {**hosting.move_plan(row['repo'], current, target, stored_secret_names(project_id), detected, default_branch), 'accountId': account['id']}
+    if row['active'] in CLOUD_TITLES:
+        cloud = CLOUD_TITLES[row['active']]
+        plan['warnings'].insert(0, f'The app runs on a server on {cloud} today. Only the site is moved: the server and its database stay on {cloud}, '
+                                   'running and billing, until you remove them on the Infrastructure tab.')
     move_id = str(uuid.uuid4())
     db.batch([
         # Only the newest plan can be approved: an older one, still shown nowhere, would start a second move.
@@ -388,7 +393,8 @@ async def run_move(project_id, move_id):
                  'settings': plan['settings'], 'branch': branch,
                  'domains': site.get('domains') or [], 'manageUrl': site.get('manageUrl') or adapter.settings_url(site)}
         set_hosting(row, {'previous': current, 'current': fresh})
-        db.run('UPDATE projects SET url = ?, active = ?, previous = ? WHERE id = ?', site['url'], plan['to'], (current or {}).get('platform'), project_id)
+        # The project is a platform site from here on. Servers it still has stay listed and removable (project_view).
+        db.run("UPDATE projects SET url = ?, active = ?, previous = ?, kind = 'platform' WHERE id = ?", site['url'], plan['to'], (current or {}).get('platform'), project_id)
         report(project_id, 'moved', {'from': (current or {}).get('platform'), 'to': plan['to'], 'url': site['url']})
         for name in plan['secrets']:
             db.run('DELETE FROM project_secrets WHERE project_id = ? AND name = ?', project_id, name)
@@ -481,12 +487,15 @@ async def pause_site(project_id: str, request: Request, session=Session):
         raise RepoError(404, 'No such site')
     if not hosting.PLATFORM_TARGETS[site['platform']]['pause']:
         raise RepoError(400, f"{hosting.PLATFORM_TARGETS[site['platform']]['name']} cannot pause a site. Delete it yourself from its settings: {site.get('deleteUrl') or site.get('manageUrl')}")
-    account = get_row('accounts', site['accountId'], session['user']['id'])
+    name = hosting.PLATFORM_TARGETS[site['platform']]['name']
+    account = db.one('SELECT * FROM accounts WHERE id = ? AND user_id = ?', site['accountId'], session['user']['id'])
+    if not account:
+        raise RepoError(409, f'The {name} account for this site was removed from Cloudhop. Connect it again on the Accounts page, then find the site again on the Hosting tab, or pause it on {name} yourself.')
     await hosting.SITES[site['platform']].pause(platform_token(account), site)
     def paused(stored):
         # A move may have finished meanwhile and shifted this site from current to previous: mark it where it is now,
         # with what the platform's pause recorded on it (Heroku keeps the dyno count to restore).
-        return {slot: {**value, **site, 'paused': True} for slot in ('current', 'previous')
+        return {slot: {**value, **site, 'paused': True, 'pausedAt': now_ms()} for slot in ('current', 'previous')
                 if (value := stored.get(slot)) and site_key(value) == site_key(site)}
     set_hosting(row, paused)
     report(row['id'], 'paused', {'platform': site['platform'], 'name': site['name'], 'by': session['user']['login']})

@@ -28,14 +28,60 @@ for cloud in "$CLOUD" $SOURCE; do
   [ "$(cfg ".clouds.$cloud != null")" = true ] || { echo "Refusing: $cloud is not connected to this project" >&2; exit 2; }
 done
 
+# Azure Pipelines passes an undefined secret as its literal "$(NAME)" text.
+for secret in CLOUDHOP_REPORT_TOKEN CLOUDHOP_ENV DIGITALOCEAN_TOKEN HCLOUD_TOKEN CLOUDHOP_SSH_KEY; do
+  case "${!secret:-}" in '$('*) printf -v "$secret" '' ;; esac
+done
+
+SETTLED='' # Set once Cloudhop was told, or could not be told, how the action ended.
+post_report() {
+  curl -sS -m 20 -X POST "$(cfg .cloudhopUrl)/api/report" -H "Authorization: Bearer ${CLOUDHOP_REPORT_TOKEN:-}" -H 'Content-Type: application/json' "$@"
+}
+# Returns 1 when Cloudhop did not record where the app now runs: that run must not look finished.
 report() {
-  local event="$1" cloud="$2" extra="${3:-{\}}"
-  local body
+  local event="$1" cloud="$2" extra="${3:-{\}}" body answer problem
   body="$(jq -n --arg event "$event" --arg cloud "$cloud" --arg run "$RUN_ID" --arg request "$REQUEST" --argjson extra "$extra" '{event: $event, cloud: $cloud, runId: $run, requestId: $request} + $extra')"
   # Retried: a lost report leaves Cloudhop showing the wrong cloud. A second copy of the same report changes nothing.
-  curl -fsS -m 20 --retry 4 --retry-delay 3 --retry-all-errors -X POST "$(cfg .cloudhopUrl)/api/report" \
-    -H "Authorization: Bearer ${CLOUDHOP_REPORT_TOKEN:-}" -H 'Content-Type: application/json' \
-    -d "$body" >/dev/null || echo "::warning::Could not report to Cloudhop"
+  if ! answer="$(post_report -f --retry 4 --retry-delay 3 --retry-all-errors -d "$body")"; then
+    echo "::warning::Could not report to Cloudhop"
+    problem='Cloudhop did not answer, or refused CLOUDHOP_REPORT_TOKEN.'
+  elif [ "$(jq -r '.applied == false and .current != true' 2>/dev/null <<<"$answer" || true)" = true ]; then
+    problem="$(jq -r '.reason // ""' <<<"$answer" | tr -d '\r\n')"
+  else
+    return 0
+  fi
+  case "$event" in deployed|switched|rolled_back|destroyed) ;; *) return 0 ;; esac
+  SETTLED=1
+  if [ -z "$REQUEST" ]; then
+    echo "::warning::This run was not started from Cloudhop, so Cloudhop does not show its result."
+    return 0
+  fi
+  echo "::error::The $ACTION on $cloud finished, but Cloudhop did not record it. $problem Fix that, then start the same action again from Cloudhop to update its record."
+  return 1
+}
+
+# Checks the report token before anything changes: without it Cloudhop would keep showing the old cloud after a switch.
+# Cloudhop answers with the project's health path.
+HEALTH_PATH="$(cfg '.healthPath // "/"')"
+begin() {
+  local answer code path
+  if [ -z "${CLOUDHOP_REPORT_TOKEN:-}" ]; then
+    SETTLED=1
+    echo "::error::The CLOUDHOP_REPORT_TOKEN secret is missing, so nothing was changed. Add it where Cloudhop's Setup tab says, then start again."
+    return 1
+  fi
+  answer="$(post_report -w '\n%{http_code}' -d "$(jq -nc --arg cloud "$CLOUD" --arg request "$REQUEST" '{event: "started", cloud: $cloud, requestId: $request}')")" || true
+  code="${answer##*$'\n'}"
+  case "$code" in
+    401|403)
+      SETTLED=1
+      echo "::error::Cloudhop refused CLOUDHOP_REPORT_TOKEN, so nothing was changed. Make a new token on the Setup tab, save it as the secret, then start again."
+      return 1 ;;
+    2??)
+      path="$(jq -r '.healthPath // ""' 2>/dev/null <<<"${answer%$'\n'*}" || true)"
+      case "$path" in /*) HEALTH_PATH="$path" ;; esac ;;
+    *) echo "::warning::Could not reach Cloudhop. The $ACTION goes on, but Cloudhop may not show its result." ;;
+  esac
 }
 
 tf() { local cloud="$1"; shift; tofu -chdir=".cloudhop/infra/$cloud" "$@"; }
@@ -44,13 +90,22 @@ tf() { local cloud="$1"; shift; tofu -chdir=".cloudhop/infra/$cloud" "$@"; }
 # in the CLOUDHOP_SSH_KEY secret. DigitalOcean and Hetzner servers are created through their APIs with a scoped token
 # secret, found again by tag or label, so there is no OpenTofu state. Hostinger uses a server the user already has.
 over_ssh() { case "$1" in digitalocean|hetzner|hostinger) return 0 ;; *) return 1 ;; esac; }
-# Azure Pipelines passes an undefined secret as its literal "$(NAME)" text.
-for secret in DIGITALOCEAN_TOKEN HCLOUD_TOKEN CLOUDHOP_SSH_KEY; do
-  case "${!secret:-}" in '$('*) printf -v "$secret" '' ;; esac
-done
 declare -A IPS=()
 SSH_DIR="$(mktemp -d)"
-trap 'rm -rf "$SSH_DIR"' EXIT
+KEPT='' # Set while a failed deploy can still go back to the version that ran before it.
+# However the script ends early, Cloudhop hears that the action failed.
+finish() {
+  local code=$?
+  trap - EXIT ERR
+  if [ "$code" != 0 ] && [ -z "$SETTLED" ] && [ "$ACTION" != recover ]; then
+    [ -z "$KEPT" ] || restore_release || true
+    report run_failed "$CLOUD" "$(jq -nc --arg action "$ACTION" --argjson restored "${RESTORED:-false}" '{action: $action, restored: $restored}')" || true
+  fi
+  rm -rf "$SSH_DIR"
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 1' INT TERM
 SSH_OPTS=(-i "$SSH_DIR/key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$SSH_DIR/known_hosts")
 
 ssh_ready() {
@@ -330,15 +385,20 @@ wait_ready() {
 
 # The app settings from CLOUDHOP_ENV, quoted so Compose passes each value on exactly as typed. Unquoted, it would fill in
 # $NAME and drop everything after " #". Values that are already quoted, which may span lines, are left as they are.
+# DB_PASSWORD and SITE_HOST are Cloudhop's: a second value would cut the app off from its database or address.
 app_env() {
-  local line name value rest quote=''
+  local line name value rest skip quote=''
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     if [ -n "$quote" ]; then
       rest="$line"
-    elif [[ "$line" =~ ^([[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.-]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+    elif skip='' && [[ "$line" =~ ^([[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.-]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
       name="${BASH_REMATCH[1]}" value="${BASH_REMATCH[3]}"
       value="${value%"${value##*[![:space:]]}"}"
+      case "${name##*[[:space:]]}" in DB_PASSWORD|SITE_HOST)
+        skip=1
+        echo "::warning::CLOUDHOP_ENV sets ${name##*[[:space:]]}, which Cloudhop sets itself. That line is left out." >&2 ;;
+      esac
       case "$value" in
         [\"\']*) quote="${value:0:1}" rest="${value:1}" ;;
         *\'*|*\\)
@@ -348,13 +408,51 @@ app_env() {
         ?*) line="$name='$value'" ;;
       esac
     fi
-    printf '%s\n' "$line"
+    [ -n "$skip" ] || printf '%s\n' "$line"
     [ -n "$quote" ] || continue
     # Does the quoted value end on this line? Escaped characters do not count.
     rest="${rest//\\\\/}"
     rest="${rest//\\"$quote"/}"
     case "$rest" in *"$quote"*) quote='' ;; esac
   done <<<"${CLOUDHOP_ENV:-}"
+}
+
+# The commit's files, with those of its submodules and Git LFS, which a CI checkout leaves out.
+source_archive() {
+  if [ -f .gitmodules ]; then
+    git submodule update --init --recursive --depth 1 || echo "::warning::Could not fetch every git submodule, so the build may miss files. A private one needs access from this pipeline."
+  fi
+  if git grep -q 'filter=lfs' -- '*.gitattributes'; then
+    { git lfs install --local && git lfs pull; } || echo "::warning::Could not fetch the Git LFS files, so the build gets small pointer files instead of them."
+  fi
+  git ls-files -z --recurse-submodules | tar --null --no-recursion -T - -czf "$1"
+}
+
+# Compose needs a newer image builder than the one Amazon Linux installs with Docker. Checked against its published hash.
+NEW_BUILDER='v="$(docker buildx version 2>/dev/null | grep -oE "v[0-9]+[.][0-9]+" | head -1 | tr -d v)"
+if [ -n "$v" ] && [ "$(uname -m)" = x86_64 ] && [ "$(printf "%s\n0.17\n" "$v" | sort -V | head -1)" != 0.17 ]; then
+  curl -fsSL https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64 -o /tmp/docker-buildx \
+    && echo "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4  /tmp/docker-buildx" | sha256sum -c - \
+    && install -D -m 755 /tmp/docker-buildx /usr/local/lib/docker/cli-plugins/docker-buildx || exit 1
+  rm -f /tmp/docker-buildx
+fi'
+
+# The running version's settings and images, kept until the new one answers. Images of failed or older builds are removed.
+KEEP_RELEASE='cd /opt/cloudhop && rm -rf previous && if [ -f compose.yml ] && docker compose ps --services | grep -qvE "^(db|redis)$"; then
+  mkdir -m 700 previous && cp -p compose.yml Caddyfile .env previous/ \
+    && for image in $(docker image ls --filter "reference=cloudhop-*:latest" --format "{{.Repository}}"); do docker tag "$image:latest" "$image:previous"; done && echo kept
+fi'
+RESTORE_RELEASE='cd /opt/cloudhop && [ -d previous ] && cp -p previous/compose.yml previous/Caddyfile previous/.env . \
+  && for image in $(docker image ls --filter "reference=cloudhop-*:previous" --format "{{.Repository}}"); do docker tag "$image:previous" "$image:latest"; done \
+  && docker compose up -d --remove-orphans'
+restore_release() {
+  echo "::error::The new version did not start on $CLOUD. Going back to the one that ran before."
+  if remote "$CLOUD" "$RESTORE_RELEASE"; then
+    RESTORED=true
+    log "The version from before this deploy runs again. Changes the new version made to the database stay."
+  else
+    echo "::error::Could not bring the earlier version back on $CLOUD. Check it now."
+  fi
 }
 
 # Images are built on the VM from the commit being deployed, so no registry or registry token is involved.
@@ -371,14 +469,14 @@ prepare_vm() {
     app_env
   } > "$tmp"
   $cp "$tmp" "$bucket/deploy/.env"
-  git archive --format=tar.gz -o "$tmp" HEAD
+  source_archive "$tmp"
   $cp "$tmp" "$bucket/deploy/source.tgz"
   rm -f "$tmp"
   $cp .cloudhop/compose.yml "$bucket/deploy/compose.yml"
   $cp .cloudhop/Caddyfile "$bucket/deploy/Caddyfile"
   remote "$cloud" "cd /opt/cloudhop && $cp $bucket/deploy/compose.yml compose.yml && $cp $bucket/deploy/Caddyfile Caddyfile && $cp $bucket/deploy/.env .env && chmod 600 .env \
     && $cp $bucket/deploy/source.tgz /tmp/source.tgz && rm -rf src && mkdir src && tar -xzf /tmp/source.tgz -C src && rm -f /tmp/source.tgz \
-    && docker compose build"
+    && { $NEW_BUILDER; } && docker compose build"
   $rm "$bucket/deploy/.env"
   $rm "$bucket/deploy/source.tgz"
 }
@@ -391,28 +489,61 @@ prepare_ssh() {
     app_env
   } > "$tmp"
   send "$cloud" "$tmp" /opt/cloudhop/.env
-  git archive --format=tar.gz -o "$tmp" HEAD
+  source_archive "$tmp"
   send "$cloud" "$tmp" /tmp/cloudhop-source.tgz
   rm -f "$tmp"
   send "$cloud" .cloudhop/compose.yml /opt/cloudhop/compose.yml
   send "$cloud" .cloudhop/Caddyfile /opt/cloudhop/Caddyfile
-  remote "$cloud" "cd /opt/cloudhop && rm -rf src && mkdir src && tar -xzf /tmp/cloudhop-source.tgz -C src && rm -f /tmp/cloudhop-source.tgz && docker compose build"
+  remote "$cloud" "cd /opt/cloudhop && rm -rf src && mkdir src && tar -xzf /tmp/cloudhop-source.tgz -C src && rm -f /tmp/cloudhop-source.tgz && { $NEW_BUILDER; } && docker compose build"
 }
 
-start_app() { remote "$1" 'cd /opt/cloudhop && docker compose up -d'; }
+# Both hold a lock on the server: a cancelled switch can start the app again while its stop command still runs there.
+start_app() { remote "$1" '(flock 9; cd /opt/cloudhop && docker compose up -d --remove-orphans && rm -f moved) 9>/opt/cloudhop/lock'; }
 
 # Stops app containers and the proxy, and keeps data containers running.
-stop_app() { remote "$1" "cd /opt/cloudhop && docker compose ps --services | grep -vE '^(db|redis)$' | xargs -r docker compose stop"; }
+stop_app() { remote "$1" "(flock 9; cd /opt/cloudhop && docker compose ps --services | grep -vE '^(db|redis)$' | xargs -r docker compose stop) 9>/opt/cloudhop/lock"; }
 
+# A cloud the app left keeps a note of where it went ("moved"), until the app starts there again. Cloudhop can miss that
+# move (a lost report), and would then offer it again: its old database copy would replace the live one.
+app_state() {
+  remote "$1" '[ ! -s /opt/cloudhop/moved ] || echo "moved:$(cat /opt/cloudhop/moved)"
+    cd /opt/cloudhop 2>/dev/null && [ -f compose.yml ] || { echo empty; exit 0; }
+    if docker compose ps --services | grep -qvE "^(db|redis)$"; then echo running; else echo stopped; fi'
+}
+note_move() { remote "$SOURCE" "echo $CLOUD > /opt/cloudhop/moved" || echo "::warning::Could not note on $SOURCE that the app moved to $CLOUD."; }
+
+# Before a switch or rollback: the app must still be where Cloudhop says. When it already moved to this cloud, only
+# Cloudhop's record is behind, so that is updated and nothing else happens.
+check_source() {
+  local state event="$1"
+  state="$(app_state "$SOURCE")" || { echo "::error::Could not read the server on $SOURCE, so nothing was changed. Run again."; exit 1; }
+  case "$state" in
+    *"moved:$CLOUD"*)
+      report "$event" "$CLOUD" "$(jq -n --arg url "$(site_url "$CLOUD")" --arg from "$SOURCE" '{url: $url, from: $from}')"
+      log "The app had already moved to $CLOUD. Nothing was changed there; Cloudhop's record is up to date again."
+      exit 0 ;;
+    *moved:*)
+      state="${state#*moved:}"
+      echo "::error::The app already moved from $SOURCE to ${state%%[!a-z]*}, so nothing was changed. Choose ${state%%[!a-z]*} in Cloudhop to update its record."
+      exit 1 ;;
+    *stopped*)
+      [ "$event" = switched ] && [ "$HAS_DB" = true ] || return 0
+      echo "::error::The app is not running on $SOURCE, so its database may be an old copy. Nothing was changed. Deploy on $SOURCE first, then switch."
+      exit 1 ;;
+  esac
+}
+
+# Same address and rule as Cloudhop's uptime check: only 2xx and 3xx count, so a 404 or 401 page is not a healthy app.
+answers() {
+  CODE="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$1$HEALTH_PATH" || true)"
+  [[ "$CODE" =~ ^[23][0-9][0-9]$ ]]
+}
 check_health() {
-  local url="$1" code
   for _ in $(seq 1 30); do
-    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$url" || echo 000)"
-    # Same rule as Cloudhop's uptime check: only 2xx and 3xx count, so a 404 or 401 page is not a healthy app.
-    if [ "$code" -ge 200 ] && [ "$code" -lt 400 ]; then return 0; fi
+    if answers "$1"; then return 0; fi
     sleep 10
   done
-  echo "$url did not respond with a healthy status" >&2
+  echo "::error::$1$HEALTH_PATH did not respond with a healthy status (last answer: ${CODE:-none}). If the app is fine and answers on another path, set the health path in the project's Settings in Cloudhop, then start again."
   return 1
 }
 
@@ -464,14 +595,28 @@ copy_database_any() {
 }
 
 do_deploy() {
+  local url state
   provision "$CLOUD"
+  # An older copy must not come back to life next to the live app after a move Cloudhop missed.
+  state="$(app_state "$CLOUD" || true)"
+  case "$state" in *moved:*)
+    state="${state#*moved:}"
+    state="${state%%[!a-z]*}"
+    if [ "$(cfg ".clouds.$state != null")" = true ] && cloud_init "$state" && [ -n "$(public_ip "$state" 2>/dev/null || true)" ] && answers "$(site_url "$state")"; then
+      echo "::error::The app moved from $CLOUD to $state and runs there, so nothing was started on $CLOUD. Choose $state in Cloudhop to update its record."
+      return 1
+    fi ;;
+  esac
+  case "$(remote "$CLOUD" "$KEEP_RELEASE")" in *kept*) KEPT=1 ;; esac
   prepare_vm "$CLOUD"
   start_app "$CLOUD"
-  local url
   url="$(site_url "$CLOUD")"
   check_health "$url"
-  report deployed "$CLOUD" "$(jq -n --arg url "$url" '{url: $url}')"
+  KEPT=''
+  # A server the user already had can hold images of their own, so only Cloudhop's servers are cleaned.
+  [ "$CLOUD" = hostinger ] || remote "$CLOUD" 'docker image prune -f && docker builder prune -f --filter until=168h' >/dev/null || true
   log "Live at $url"
+  report deployed "$CLOUD" "$(jq -n --arg url "$url" '{url: $url}')"
 }
 
 # From the moment a switch or rollback stops the app until the other cloud is live, this file names the action. If
@@ -489,7 +634,8 @@ put_back() {
   if start_app "$SOURCE"; then rm -f "$UNFINISHED"; else echo "::error::Could not restart $SOURCE. Check it now."; fi
   if [ "$action" = switch ]; then
     remote "$CLOUD" "cd /opt/cloudhop && docker compose stop" || true
-    report switch_failed "$SOURCE"
+    report switch_failed "$SOURCE" || true
+    SETTLED=1
   else
     stop_app "$CLOUD" || true
   fi
@@ -501,8 +647,10 @@ leave_source() {
   stop_app "$SOURCE"
 }
 arrived() {
-  trap - ERR INT TERM
+  trap - ERR
+  trap 'exit 1' INT TERM
   rm -f "$UNFINISHED"
+  note_move
 }
 do_recover() {
   [ -f "$UNFINISHED" ] || return 0
@@ -516,6 +664,8 @@ do_recover() {
 do_switch() {
   [ -n "$SOURCE" ] && [ "$SOURCE" != "$CLOUD" ] || { echo "Switch needs a different source cloud" >&2; exit 1; }
   cloud_init "$SOURCE"
+  cloud_init "$CLOUD"
+  check_source switched
   provision "$CLOUD"
   prepare_vm "$CLOUD"
 
@@ -528,14 +678,15 @@ do_switch() {
   check_health "$url"
   arrived
   finished="$(date +%s)"
-  report switched "$CLOUD" "$(jq -n --arg url "$url" --arg from "$SOURCE" --argjson seconds "$((finished - started))" '{url: $url, from: $from, downtimeSeconds: $seconds}')"
   log "Switched to $CLOUD in $((finished - started)) seconds of downtime. New address: $url. $SOURCE app is stopped and still billing until destroyed."
+  report switched "$CLOUD" "$(jq -n --arg url "$url" --arg from "$SOURCE" --argjson seconds "$((finished - started))" '{url: $url, from: $from, downtimeSeconds: $seconds}')"
 }
 
 # Writes made on the current cloud since the switch stay there and are not copied back.
 do_rollback() {
   cloud_init "$CLOUD"
   cloud_init "$SOURCE"
+  check_source rolled_back
   leave_source
   start_app "$CLOUD"
   local url
@@ -608,6 +759,7 @@ check_access() {
   report access "$CLOUD" "$(jq -nc --argjson checks "$checks" '{checks: $checks}')"
 }
 
+case "$ACTION" in plan|recover) ;; *) begin ;; esac
 case "$ACTION" in
   verify)
     if over_ssh "$CLOUD"; then

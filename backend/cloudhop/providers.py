@@ -61,7 +61,8 @@ async def http(url, auth, method='GET', body=None, form=None, raw=False, with_he
         headers['Authorization'] = auth
     # Bitbucket's commit endpoint takes multipart form fields, one per file.
     files = [(key, (None, value)) for key, value in form] if form else None
-    response = await net.client.request(method, url, headers=headers, json=body, files=files)
+    # A renamed repo answers with a redirect to its new address. httpx drops the token when the host changes.
+    response = await net.client.request(method, url, headers=headers, json=body, files=files, follow_redirects=True)
     if response.is_success:
         if raw:
             return response.text
@@ -190,13 +191,37 @@ class GitHub:
     async def read_file(self, cred, repo, info, path):
         return await http(f"https://raw.githubusercontent.com/{repo}/{enc(info['defaultBranch'])}/{enc_path(path)}", cred['auth'], raw=True)
 
-    async def open_change_request(self, cred, repo, info, files, existing, title, description):
+    async def open_change_request(self, cred, repo, info, files, existing, title, description, previous=None):
+        """Opens a pull request with the files. `previous` is the address of an earlier one: while that is still open, it
+        gets a new commit instead, so installing again does not leave several pull requests to choose from."""
         async def api(path, **options):
             return await http(f'{self.API}/repos/{repo}{path}', cred['auth'], **options)
+
+        def entries(items):
+            return [{'path': file['path'], 'mode': '100755' if file.get('executable') else '100644', 'type': 'blob', 'content': file['content']} for file in items]
+        number = re.search(r'/pull/(\d+)$', previous or '')
+        if number:
+            try:
+                pr = await api(f'/pulls/{number.group(1)}')
+            except RepoError as error:
+                if error.status != 404:
+                    raise
+                pr = {}
+            head = pr.get('head') or {}
+            if pr.get('state') == 'open' and str(head.get('ref')).startswith('cloudhop/install-') and pr['base']['ref'] == info['defaultBranch']:
+                tip = await api(f"/git/commits/{head['sha']}")
+                there = {entry['path'] for entry in (await api(f"/git/trees/{tip['tree']['sha']}?recursive=1"))['tree']}
+                # A Dockerfile already in the pull request may have been corrected by hand, so it stays as it is.
+                files = [file for file in files if not (file['path'].rsplit('/', 1)[-1] == 'Dockerfile' and file['path'] in there)]
+                tree = await api('/git/trees', method='POST', body={'base_tree': tip['tree']['sha'], 'tree': entries(files)})
+                if tree['sha'] != tip['tree']['sha']:
+                    commit = await api('/git/commits', method='POST', body={'message': title, 'tree': tree['sha'], 'parents': [head['sha']]})
+                    await api(f"/git/refs/heads/{enc_path(head['ref'])}", method='PATCH', body={'sha': commit['sha']})
+                await api(f'/pulls/{number.group(1)}', method='PATCH', body={'body': description})
+                return pr['html_url']
         head = await api(f"/git/ref/heads/{enc(info['defaultBranch'])}")
         base = await api(f"/git/commits/{head['object']['sha']}")
-        tree = await api('/git/trees', method='POST', body={'base_tree': base['tree']['sha'], 'tree': [
-            {'path': file['path'], 'mode': '100755' if file.get('executable') else '100644', 'type': 'blob', 'content': file['content']} for file in files]})
+        tree = await api('/git/trees', method='POST', body={'base_tree': base['tree']['sha'], 'tree': entries(files)})
         commit = await api('/git/commits', method='POST', body={'message': title, 'tree': tree['sha'], 'parents': [head['object']['sha']]})
         branch = f"cloudhop/install-{commit['sha'][:8]}"
         await api('/git/refs', method='POST', body={'ref': f'refs/heads/{branch}', 'sha': commit['sha']})
@@ -227,8 +252,14 @@ class GitHub:
 
     async def runs(self, cred, repo):
         data = await http(f'{self.API}/repos/{repo}/actions/workflows/cloudhop.yml/runs?per_page=10', cred['auth'])
-        return [{'id': run['id'], 'title': run.get('display_title'), 'status': 'completed' if run['status'] == 'completed' else 'in_progress', 'conclusion': run.get('conclusion'), 'url': run.get('html_url'), 'startedAt': run.get('run_started_at')}
+        return [{'id': run['id'], 'title': run.get('display_title'), 'status': self.RUN_STATUS.get(run['status'], 'in_progress'), 'conclusion': run.get('conclusion'), 'url': run.get('html_url'), 'startedAt': run.get('run_started_at')}
                 for run in data['workflow_runs']]
+
+    # A run held by the environment's required reviewers is "waiting"; one GitHub found no machine for yet is "queued".
+    RUN_STATUS = {'completed': 'completed', 'waiting': 'waiting', 'action_required': 'waiting', 'queued': 'queued', 'pending': 'queued', 'requested': 'queued'}
+
+    async def cancel_run(self, cred, repo, run_id):
+        await http(f'{self.API}/repos/{repo}/actions/runs/{enc(run_id)}/cancel', cred['auth'], method='POST')
 
     async def archive_url(self, cred, repo, ref):
         """A short-lived download link for the repo at `ref`. GitHub answers with a redirect to a signed link that

@@ -31,6 +31,7 @@ ACTIONS = {'verify', 'plan', 'deploy', 'switch', 'rollback', 'destroy', 'report'
 # Reports that move the active-cloud pointer, and the approved action each must belong to.
 # Reports older than this are deleted by the background job.
 REPORT_DAYS = 365
+OUTAGE_CHECKS = 3  # Failed checks in a row (15 minutes) before an outage goes into the project's activity.
 STATE_EVENTS = {'deployed': 'deploy', 'switched': 'switch', 'switch_failed': 'switch', 'rolled_back': 'rollback', 'destroyed': 'destroy'}
 # A new run takes a moment to appear in the code host's run list. Within this window the reservation alone blocks a second start.
 RESERVE_MS = 120_000
@@ -215,7 +216,7 @@ def install_description(provider, notes):
         f'Set CLOUDHOP_REPORT_TOKEN and CLOUDHOP_ENV in {SECRET_PLACES[provider]}.',
     ]
     if provider == 'github':
-        lines += ['', 'Cloud access is limited to the `cloudhop` GitHub environment, which only the default branch may use. Add required reviewers to it for a second approval on every run.']
+        lines += ['', 'Cloud access is limited to the `cloudhop` GitHub environment, which only the default branch may use. Add required reviewers to it for a second approval on every run, including the daily cost refresh.']
     if provider == 'gitlab':
         lines += ['', 'Cloud access is limited to pipelines on the default branch. Protect that branch.']
     if provider == 'bitbucket':
@@ -236,6 +237,7 @@ def health_url(project):
 
 
 async def check_site(project):
+    site = json.loads(project.get('hosting') or '{}').get('current') or {}
     started = now_ms()
     ok, code = 0, None
     try:
@@ -245,8 +247,29 @@ async def check_site(project):
         ok = 1 if 200 <= code < 400 else 0
     except Exception:  # Unreachable counts as down.
         pass
+    if site.get('paused'):
+        # Meant to be down, so it is no outage. When it answers an hour later the user resumed it on the platform; right
+        # after pausing, the answer can still come from a cache.
+        if not ok or now_ms() - (site.get('pausedAt') or 0) < HOUR:
+            return
+        db.run("UPDATE projects SET hosting = json_remove(hosting, '$.current.paused', '$.current.pausedAt') WHERE id = ?", project['id'])
     db.run('INSERT INTO checks (project_id, at, ok, status, ms) VALUES (?, ?, ?, ?, ?)', project['id'], now_ms(), ok, code, now_ms() - started if ok else None)
+    note_outage(project, code)
 
+
+def note_outage(project, code):
+    """Adds one activity row when a site has failed OUTAGE_CHECKS checks in a row, and one when it answers again."""
+    recent = db.all('SELECT ok FROM checks WHERE project_id = ? ORDER BY at DESC, rowid DESC LIMIT ?', project['id'], OUTAGE_CHECKS)
+    last = db.one("SELECT event FROM reports WHERE project_id = ? AND event IN ('outage', 'recovered') ORDER BY id DESC LIMIT 1", project['id'])
+    down = bool(last) and last['event'] == 'outage'
+    event = None
+    if not down and len(recent) == OUTAGE_CHECKS and not any(check['ok'] for check in recent):
+        event = {'event': 'outage', 'status': code, 'url': health_url(project)}
+    elif down and recent and recent[0]['ok']:
+        event = {'event': 'recovered', 'url': health_url(project)}
+    if event:
+        db.run('INSERT INTO reports (project_id, at, event, data) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)',
+               project['id'], now_ms(), event['event'], json.dumps(event), project['id'])
 
 
 def signed_in(request: Request):

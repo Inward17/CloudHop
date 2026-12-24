@@ -28,7 +28,7 @@ async def github_api(path, token=None, method='GET', body=None):
     headers = {'Accept': 'application/vnd.github+json'}
     if token:
         headers['Authorization'] = f'Bearer {token}'
-    response = await net.client.request(method, f'https://api.github.com{path}', headers=headers, json=body)
+    response = await net.client.request(method, f'https://api.github.com{path}', headers=headers, json=body, follow_redirects=True)
     if response.is_success:
         return None if response.status_code == 204 else response.json()
     if response.status_code == 401:
