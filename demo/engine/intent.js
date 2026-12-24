@@ -94,7 +94,7 @@ export function proposalFor(text, project) {
     return requireConnected(cloud) ?? {
       action: 'destroy', cloud, source: '', confirmText: cloud,
       summary: `Permanently delete everything Cloudhop created on ${CLOUD_NAMES[cloud]}`,
-      warnings: [cloud === active ? 'This is your live cloud. Your app and its database will be gone.' : 'Its database copy will be gone, so rolling back will no longer be possible.'],
+      warnings: [cloud === active ? 'This is your live cloud. Your app and its database will be gone.' : cloud === previous ? 'Its database copy will be gone, so rolling back will no longer be possible.' : 'The server and any data left on it will be gone.'],
     };
   }
   if (/\b(cost|costs|spend|credit|credits|bill|refresh)\b/.test(input)) {

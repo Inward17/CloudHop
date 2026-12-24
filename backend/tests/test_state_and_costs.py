@@ -260,3 +260,10 @@ def test_a_hosting_platform_is_never_counted_as_a_server():
     from cloudhop.routes.projects import billed_servers
     row = {'id': 'none', 'servers': None, 'created_at': 9e15, 'active': 'vercel', 'previous': 'aws'}
     assert billed_servers(row) == ['aws']
+
+
+def test_removing_an_old_server_does_not_talk_about_rolling_back():
+    from cloudhop.intent import proposal_for
+    project = {'clouds': {'aws': {}, 'gcp': {}, 'hetzner': {}}, 'active': 'gcp', 'previous': 'aws', 'servers': ['aws', 'gcp', 'hetzner']}
+    assert 'rolling back' in proposal_for('destroy aws', project)['warnings'][0]
+    assert 'rolling back' not in proposal_for('destroy hetzner', project)['warnings'][0]

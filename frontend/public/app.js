@@ -1443,7 +1443,7 @@ function routeCard(project) {
   return el('section', { className: 'card stack' },
     cardHead('Where it runs', 'Your app runs in your own cloud account.'),
     el('div', { className: second ? 'route' : '', ariaLabel: project.active ? `Live on ${CLOUD_NAMES[project.active]}` : 'Not deployed' }, ...nodes),
-    rest.length ? text('p', `Also connected: ${rest.map((cloud) => CLOUD_NAMES[cloud]).join(', ')}.`, 'muted small') : null);
+    rest.length ? text('p', `Also connected: ${rest.map((cloud) => `${CLOUD_NAMES[cloud]}${project.servers?.includes(cloud) ? ' (its old server still bills)' : ''}`).join(', ')}.`, 'muted small') : null);
 }
 
 function actionsCard(project, afterRun) {
@@ -1913,7 +1913,7 @@ function deleteProjectCard(project) {
     text('p', 'Removes this project, its history and uptime data from Cloudhop. Its report token stops working.', 'muted small'),
     live ? notice(`Servers and buckets Cloudhop created in ${Object.keys(project.clouds).map((cloud) => CLOUD_NAMES[cloud]).join(', ')} are not removed and keep billing. Remove them above first if you want them gone.`) : null,
     text('p', 'Files in your repo, including the Cloudhop pipeline, stay as they are. Delete them in the repo if you no longer need them.', 'muted small'),
-    servers.length ? el('label', { className: 'log-auto' }, leave, `I will remove the server on ${servers.map((cloud) => CLOUD_NAMES[cloud]).join(' and ')} in the cloud myself. It keeps billing until then.`) : null,
+    servers.length ? el('label', { className: 'log-auto' }, leave, `I will remove what still runs on ${servers.map((cloud) => CLOUD_NAMES[cloud]).join(', ')} in the cloud myself. It keeps billing until then.`) : null,
     el('div', { className: 'fields' }, confirmLabel), el('div', {}, remove));
 }
 

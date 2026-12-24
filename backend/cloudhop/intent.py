@@ -116,7 +116,9 @@ def proposal_for(text, project):
         return require_connected(cloud) or {
             'action': 'destroy', 'cloud': cloud, 'source': '', 'confirmText': cloud,
             'summary': f'Permanently delete everything Cloudhop created on {CLOUD_NAMES[cloud]}',
-            'warnings': ['This is your live cloud. Your app and its database will be gone.' if cloud == active else 'Its database copy will be gone, so rolling back will no longer be possible.'],
+            'warnings': ['This is your live cloud. Your app and its database will be gone.' if cloud == active
+                         else 'Its database copy will be gone, so rolling back will no longer be possible.' if cloud == previous
+                         else 'The server and any data left on it will be gone.'],
         }
     first = clouds[0] if clouds else None
     if _has(r'\b(cost|costs|spend|credit|credits|bill|refresh)\b', text):
