@@ -82,6 +82,14 @@ def test_each_code_host_gets_its_own_ci_file_and_never_overwrites_an_existing_on
     assert not any(file['path'] == '.cloudhop/ci.sh' for file in ci('github')['files'])
 
 
+def test_azure_conditions_use_only_functions_azure_knows():
+    # GitHub's failure() and cancelled() do not exist on Azure, where the recovery step would never run.
+    conditions = re.findall(r'^\s*condition: (.+)$', (TEMPLATE_DIR / 'azure-pipelines.yml').read_text(encoding='utf-8'), re.MULTILINE)
+    assert 'or(failed(), canceled())' in conditions
+    known = {'always', 'and', 'canceled', 'eq', 'failed', 'ne', 'not', 'or', 'succeeded', 'succeededOrFailed'}
+    assert {name for condition in conditions for name in re.findall(r'(\w+)\(', condition)} <= known
+
+
 def test_clouds_trust_only_the_right_ci_identity_for_each_code_host():
     assert trust_for('github', {'repo': 'o/r'})['subject'] == 'repo:o/r:environment:cloudhop'
     newer = trust_for('github', {'repo': 'o/r', 'subjectPrefix': 'repo:o@1/r@2'})
