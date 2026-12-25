@@ -82,21 +82,7 @@ def test_a_repo_that_cannot_be_protected_says_so_in_the_pull_request(client, sho
     assert 'could not protect' in hosts.json(lambda call: call['method'] == 'POST' and call['url'].endswith('/pulls'))['body']
 
 
-async def test_connections_to_a_host_are_reused_after_a_busy_moment():
-    opened = []
-
-    async def answer(reader, writer):
-        opened.append(1)
-        try:
-            while await reader.readuntil(b'\r\n\r\n'):
-                await asyncio.sleep(0.05)  # Slow enough that the whole burst is open at once.
-                writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
-        except (asyncio.IncompleteReadError, ConnectionError):
-            writer.close()
-    server = await asyncio.start_server(answer, '127.0.0.1', 0, backlog=100)
-    address = f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}/'
-    async with net._client() as outside:
-        for _ in range(2):
-            await asyncio.gather(*(outside.get(address) for _ in range(50)))
-    server.close()
-    assert len(opened) == 50, 'the second burst opened no new connections'
+def test_connections_outlive_a_poll_but_stay_few():
+    assert net.LIMITS.keepalive_expiry > 15, 'an open project page asks every 15 seconds'
+    assert net.LIMITS.max_keepalive_connections <= 20, 'httpx checks every idle connection on every call'
+    assert net._client()._transport._pool._keepalive_expiry == net.LIMITS.keepalive_expiry

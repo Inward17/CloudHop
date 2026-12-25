@@ -22,9 +22,10 @@ async def _note_provider_error(response):
         oplog.record('provider_error', f'{response.request.method} {url.host}{url.path} answered {response.status_code}', host=url.host, status=response.status_code)
 
 
-# Open connections are kept for reuse. httpx's defaults (20 connections, 5 seconds) close them between two polls of an open
-# project page (every 15 seconds), so busy pages paid for a new TLS connection on almost every call.
-LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=100, keepalive_expiry=30)
+# Idle connections are kept for 30 seconds, not httpx's 5, so that an open project page, which asks every 15 seconds, finds
+# one ready. Keep the count low: httpx checks every idle connection on every call, and with 100 of them that check took
+# most of the CPU at 400 users and halved what the server could do.
+LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=30)
 
 
 def _client(transport=None):
