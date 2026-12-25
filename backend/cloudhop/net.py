@@ -22,8 +22,13 @@ async def _note_provider_error(response):
         oplog.record('provider_error', f'{response.request.method} {url.host}{url.path} answered {response.status_code}', host=url.host, status=response.status_code)
 
 
+# Open connections are kept for reuse. httpx's defaults (20 connections, 5 seconds) close them between two polls of an open
+# project page (every 15 seconds), so busy pages paid for a new TLS connection on almost every call.
+LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=100, keepalive_expiry=30)
+
+
 def _client(transport=None):
-    return httpx.AsyncClient(timeout=30, headers={'User-Agent': 'cloudhop'}, transport=transport, event_hooks={'response': [_note_provider_error]})
+    return httpx.AsyncClient(timeout=30, limits=LIMITS, headers={'User-Agent': 'cloudhop'}, transport=transport, event_hooks={'response': [_note_provider_error]})
 
 
 client = _client()

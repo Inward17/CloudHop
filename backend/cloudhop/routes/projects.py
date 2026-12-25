@@ -1,5 +1,6 @@
 """Project routes: create, connect clouds, install, run actions, plain-words commands, pipeline reports."""
 
+import asyncio
 import ipaddress
 import json
 import re
@@ -22,7 +23,7 @@ from ..providers import ADAPTERS, credentials_for, parse_repo_for, provider_of, 
 from ..store import decrypt_with_env, next_state, public_project, random_token, report_data, sha256, summarize_checks, uptime_summary
 from ..timeutil import js_round, now_ms
 from .moves import move_summary, platform_accounts, platform_token, set_hosting
-from ..web import ACTIONS, CLOUDS, DAY, HOUR, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, RESERVE_MS, SSLIP_URL, STATE_EVENTS, Session, check_repo_allowed, check_still_allowed, env, get_row, install_description, parse_credits, project_access, read_json
+from ..web import ACTIONS, CLOUDS, DAY, HOUR, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, RESERVE_MS, SSLIP_URL, STATE_EVENTS, Session, check_repo_allowed, check_still_allowed, code_access, env, get_row, install_description, parse_credits, project_access, read_json
 
 router = APIRouter()
 
@@ -304,9 +305,15 @@ async def project_status(project_id: str, session=Session):
     runs, runs_error, renamed = [], None, None
     if row['pr_url']:
         try:
-            adapter, cred, info = await project_access(row)
+            adapter, cred = await code_access(row)
+            # Asked together: this page polls, and one after the other doubles its wait.
+            info, listed = await asyncio.gather(adapter.repo_info(cred, row['repo']), adapter.runs(cred, row['repo']), return_exceptions=True)
+            if isinstance(info, BaseException):
+                raise info
             renamed = info['repo'] if info['repo'].lower() != row['repo'].lower() else None
-            runs = await adapter.runs(cred, row['repo'])
+            if isinstance(listed, BaseException):
+                raise listed
+            runs = listed
         except RepoError as error:
             runs_error = error.message
     cost = db.one("SELECT at, data FROM reports WHERE project_id = ? AND event = 'report' ORDER BY at DESC, id DESC LIMIT 1", project_id)
@@ -438,14 +445,25 @@ async def install(project_id: str, session=Session):
     cloudhop_url = env['PUBLIC_URL'].rstrip('/')
     generated = install_files(row['repo'], service_map, clouds, cloudhop_url, provider=row['provider'], existing_paths=manifests['paths'])
     notes = list(generated['notes'])
-    if hasattr(adapter, 'protect_environment'):
+
+    async def protect_and_describe():
         try:
             await adapter.protect_environment(cred, row['repo'], info)
         except RepoError:
             notes.append(f"Cloudhop could not protect the `cloudhop` environment. In repo Settings > Environments > cloudhop, limit deployment branches to {info['defaultBranch']}. "
                          'Without that, anyone who can push a branch can use your cloud access.')
-    pr_url = await adapter.open_change_request(cred, row['repo'], info, generated['files'], manifests['paths'], 'Add Cloudhop deployment files', install_description(row['provider'], notes),
-                                               **({'previous': row['pr_url']} if row['provider'] == 'github' else {}))
+        return install_description(row['provider'], notes)
+
+    change = (cred, row['repo'], info, generated['files'], manifests['paths'], 'Add Cloudhop deployment files')
+    if row['provider'] == 'github':
+        # The environment is protected while the files are prepared, and always before they are pushed.
+        described = asyncio.create_task(protect_and_describe())
+        try:
+            pr_url = await adapter.open_change_request(*change, described, previous=row['pr_url'])
+        finally:
+            await asyncio.gather(described, return_exceptions=True)  # Never leave it running, or its error unread.
+    else:
+        pr_url = await adapter.open_change_request(*change, install_description(row['provider'], notes))
     portability = portability_report(service_map)['worst']
     db.run('UPDATE projects SET pr_url = ?, portability = ? WHERE id = ? AND user_id = ?', pr_url, portability, project_id, user_id)
     return {'prUrl': pr_url, 'portability': portability, 'reachable': not re.search(r'localhost|127\.0\.0\.1', cloudhop_url)}

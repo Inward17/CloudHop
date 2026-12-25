@@ -4,6 +4,7 @@ GitHub uses GitHub Actions; the others use their own CI with the shared .cloudho
 """
 import asyncio
 import base64
+import inspect
 import json
 import re
 from urllib.parse import quote, unquote
@@ -193,7 +194,9 @@ class GitHub:
 
     async def open_change_request(self, cred, repo, info, files, existing, title, description, previous=None):
         """Opens a pull request with the files. `previous` is the address of an earlier one: while that is still open, it
-        gets a new commit instead, so installing again does not leave several pull requests to choose from."""
+        gets a new commit instead, so installing again does not leave several pull requests to choose from.
+        `description` is the text, or an awaitable that gives it. Nothing is pushed before that is done, so the caller can
+        finish protecting the repo while the files are prepared."""
         async def api(path, **options):
             return await http(f'{self.API}/repos/{repo}{path}', cred['auth'], **options)
 
@@ -214,18 +217,20 @@ class GitHub:
                 # A Dockerfile already in the pull request may have been corrected by hand, so it stays as it is.
                 files = [file for file in files if not (file['path'].rsplit('/', 1)[-1] == 'Dockerfile' and file['path'] in there)]
                 tree = await api('/git/trees', method='POST', body={'base_tree': tip['tree']['sha'], 'tree': entries(files)})
+                text = await description if inspect.isawaitable(description) else description
                 if tree['sha'] != tip['tree']['sha']:
                     commit = await api('/git/commits', method='POST', body={'message': title, 'tree': tree['sha'], 'parents': [head['sha']]})
                     await api(f"/git/refs/heads/{enc_path(head['ref'])}", method='PATCH', body={'sha': commit['sha']})
-                await api(f'/pulls/{number.group(1)}', method='PATCH', body={'body': description})
+                await api(f'/pulls/{number.group(1)}', method='PATCH', body={'body': text})
                 return pr['html_url']
         head = await api(f"/git/ref/heads/{enc(info['defaultBranch'])}")
         base = await api(f"/git/commits/{head['object']['sha']}")
         tree = await api('/git/trees', method='POST', body={'base_tree': base['tree']['sha'], 'tree': entries(files)})
         commit = await api('/git/commits', method='POST', body={'message': title, 'tree': tree['sha'], 'parents': [head['object']['sha']]})
+        text = await description if inspect.isawaitable(description) else description
         branch = f"cloudhop/install-{commit['sha'][:8]}"
         await api('/git/refs', method='POST', body={'ref': f'refs/heads/{branch}', 'sha': commit['sha']})
-        pr = await api('/pulls', method='POST', body={'title': title, 'head': branch, 'base': info['defaultBranch'], 'body': description})
+        pr = await api('/pulls', method='POST', body={'title': title, 'head': branch, 'base': info['defaultBranch'], 'body': text})
         return pr['html_url']
 
     async def protect_environment(self, cred, repo, info):

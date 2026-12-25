@@ -158,13 +158,19 @@ async def check_still_allowed(account, repo, user_id, cred):
     _repo_access[key] = now
 
 
-async def project_access(row):
-    """Everything needed to talk to a project's code host: the adapter, credentials and repo details."""
+async def code_access(row):
+    """The adapter and credentials for a project's code host, once this person may still use the repo."""
     account = get_row('accounts', row['account_id'], row['user_id'])
     check_repo_allowed(account, row['repo'])
     adapter = ADAPTERS[row['provider']]
     cred = await credentials_for(env, account)
     await check_still_allowed(account, row['repo'], row['user_id'], cred)
+    return adapter, cred
+
+
+async def project_access(row):
+    """Everything needed to talk to a project's code host: the adapter, credentials and repo details."""
+    adapter, cred = await code_access(row)
     return adapter, cred, await adapter.repo_info(cred, row['repo'])
 
 
