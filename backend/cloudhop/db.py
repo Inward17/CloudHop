@@ -4,6 +4,7 @@ ponytail: one SQLite file and one connection behind one lock. FastAPI runs plain
 threads, so every use takes the lock; a batch holds it for its whole transaction. Enough for one server;
 move to Postgres when Cloudhop runs on more than one machine.
 """
+import contextlib
 import hashlib
 from itertools import pairwise
 import os
@@ -52,7 +53,9 @@ CREATE INDEX IF NOT EXISTS ops_log_by_kind ON ops_log (kind, id);
 COLUMNS = {'projects': [('kind', "TEXT NOT NULL DEFAULT 'cloud'"), ('hosting', "TEXT NOT NULL DEFAULT '{}'"), ('health_path', "TEXT NOT NULL DEFAULT '/'"),
                          # Clouds still billed for this project, as JSON: a list, or null when unknown. NULL (never set) is
                          # worked out once from the reports; see main.billed_servers.
-                         ('servers', 'TEXT')],
+                         ('servers', 'TEXT'),
+                         # When the install that is running now started, so a second one cannot start beside it.
+                         ('installing_at', 'INTEGER')],
            # Hash of this row and the project's previous row, so an edited or removed row shows. See verify_chain.
            'reports': [('chain', 'TEXT')]}
 # Runs after every insert into reports, whoever writes it.
@@ -122,16 +125,22 @@ def run(sql, *args):
         return conn().execute(sql, args).rowcount
 
 
+@contextlib.contextmanager
 def locked():
-    """The database lock, for a read and the writes that depend on it: nothing else can write in between."""
-    return _lock
+    """For a read and the writes that depend on it: nothing else can write in between, in this process or in another one
+    that uses the same file. All of it is saved, or none when it raises. Never await inside."""
+    with _lock:
+        connection = conn()
+        if connection.in_transaction:  # Already inside a locked() block, which saves everything at its end.
+            yield
+            return
+        with connection:
+            connection.execute('BEGIN IMMEDIATE')
+            yield
 
 
 def batch(statements):
     """Runs (sql, args) pairs in one transaction."""
-    with _lock:
-        connection = conn()
-        with connection:
-            connection.execute('BEGIN')
-            for sql, args in statements:
-                connection.execute(sql, args)
+    with locked():
+        for sql, args in statements:
+            conn().execute(sql, args)

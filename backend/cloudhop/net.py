@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from . import oplog
-from .errors import RepoError
+from .errors import RepoError, Unreachable
 
 log = logging.getLogger('cloudhop')
 
@@ -47,7 +47,8 @@ def use(transport):
 def guard(service):
     """Decorator for the code that reads another service's answers: a function, or every async method of a class. An
     answer in an unexpected shape becomes one clear error for the user instead of a crash. The details, with where it
-    happened, go to the operator log, so a mistake in Cloudhop's own code is still found."""
+    happened, go to the operator log, so a mistake in Cloudhop's own code is still found. No answer at all (a timeout,
+    a refused or dropped connection) becomes one that names the service."""
     def wrap(call):
         if isinstance(call, type):
             for name, method in list(vars(call).items()):
@@ -59,6 +60,9 @@ def guard(service):
         async def guarded(*args, **kwargs):
             try:
                 return await call(*args, **kwargs)
+            except httpx.RequestError as error:
+                oplog.record('provider_error', f'{service} did not answer: {type(error).__name__}')
+                raise Unreachable(504, f'{service} is not answering. Try again in a few minutes.') from error
             except (LookupError, TypeError, AttributeError, ValueError, RecursionError) as error:
                 log.warning('%s sent an unexpected answer, or Cloudhop misread it', service, exc_info=error)
                 raise RepoError(502, f'{service} sent an answer Cloudhop does not understand. Try again in a few minutes.') from error
