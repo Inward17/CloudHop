@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cloudhop.generate import bootstrap_for, trust_for  # noqa: E402
 
 SAMPLES = {
-    'github': {'repo': 'acme/shop'},
+    'github': {'repo': 'acme/shop', 'subjectPrefix': 'repo:acme@123456/shop@456789'},
     'gitlab': {'repo': 'acme/platform/shop', 'defaultBranch': 'main'},
     'bitbucket': {'workspace': 'acme', 'workspaceUuid': '{922e118c-f34f-4226-a897-0e0afbec553d}', 'repositoryUuid': '{1de489be-ce6a-42a0-a8c8-eadbf1174ac7}'},
     'azure': {'organization': 'acme', 'project': 'Web Shop', 'organizationId': '00000000-0000-4000-8000-000000000001'},

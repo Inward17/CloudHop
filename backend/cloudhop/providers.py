@@ -169,6 +169,20 @@ class GitHub:
         # GitHub's own spelling, so Owner/Repo and owner/repo are one project.
         return {'repo': info.get('full_name') or repo, 'defaultBranch': info['default_branch']}
 
+    async def subject_prefix(self, cred, repo):
+        """How this repo's GitHub Actions jobs name it to AWS and GCP: "repo:owner/name", or "repo:owner@ID/name@ID" for
+        repos created, renamed or transferred after 15 July 2026. A cloud that trusts the other form refuses every run."""
+        claim = await http(f'{self.API}/repos/{repo}/actions/oidc/customization/sub', cred['auth']) or {}
+        if claim.get('use_default') is False:
+            raise RepoError(400, f'{repo} uses its own sign-in format for GitHub Actions, which Cloudhop cannot set up. Go back to the default with '
+                                 f'"gh api -X PUT repos/{repo}/actions/oidc/customization/sub -F use_default=true", then connect the cloud again. '
+                                 'Other clouds that trust the current format need updating too.')
+        prefix = str(claim.get('sub_claim_prefix'))
+        # The cloud trusts exactly this text, so it must name this repo and nothing else.
+        if re.sub(r'@[0-9]+(?=/|$)', '', prefix).lower() != f'repo:{repo}'.lower():
+            raise RepoError(502, 'GitHub did not say how this repo signs in to a cloud. Try again in a few minutes.')
+        return prefix
+
     async def list_paths(self, cred, repo, info):
         tree = await http(f"{self.API}/repos/{repo}/git/trees/{enc(info['defaultBranch'])}?recursive=1", cred['auth'])
         return {'entries': [{'path': entry['path'], 'size': entry.get('size')} for entry in tree['tree'] if entry['type'] == 'blob'], 'truncated': tree.get('truncated', False)}

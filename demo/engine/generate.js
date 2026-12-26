@@ -157,12 +157,12 @@ export function cloudConfig(cloud, input, repo) {
 /* Which CI identity the clouds trust. Each CI issues its own OIDC tokens; AWS and GCP accept a
    token only from this repo (and branch or environment where the CI puts that in the token). */
 
-const SAFE = /^[\w.\-/{}:* ]+$/;
+const SAFE = /^[\w.\-/{}:*@ ]+$/;
 
 export function trustFor(provider, info) {
   let trust;
   if (provider === 'github') {
-    const subject = `repo:${info.repo}:environment:cloudhop`;
+    const subject = `${info.subjectPrefix ?? `repo:${info.repo}`}:environment:cloudhop`;
     trust = { issuer: 'token.actions.githubusercontent.com', gcpIssuer: 'https://token.actions.githubusercontent.com', awsAudience: 'sts.amazonaws.com', gcpAudience: '', subject, gcpCondition: `assertion.sub == '${subject}'` };
   } else if (provider === 'gitlab') {
     const subject = `project_path:${info.repo}:ref_type:branch:ref:${info.defaultBranch}`;

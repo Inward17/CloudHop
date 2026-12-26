@@ -121,6 +121,19 @@ async def test_azure_org_check_push_pull_request_and_pipeline_created_on_first_r
     assert [item['conclusion'] for item in await adapter.runs(cred, 'contoso/Web Shop/api')] == ['success']
 
 
+async def test_github_subject_is_the_one_github_sends_and_names_only_this_repo(fake_hosts):
+    async def ask(answer):
+        fake_hosts({'GET /repos/o/r/actions/oidc/customization/sub': answer})
+        return await ADAPTERS['github'].subject_prefix({'auth': 'Bearer t'}, 'o/r')
+    assert await ask({'use_default': True, 'use_immutable_subject': False, 'sub_claim_prefix': 'repo:o/r'}) == 'repo:o/r'
+    assert await ask({'use_default': True, 'use_immutable_subject': True, 'sub_claim_prefix': 'repo:O@1/r@2'}) == 'repo:O@1/r@2'
+    with pytest.raises(RepoError, match='use_default=true'):
+        await ask({'use_default': False, 'include_claim_keys': ['repository_id'], 'sub_claim_prefix': 'repo:o/r'})
+    for wrong in ('repo:o/other', 'repo:o@1/r@2/x', 'repo:*', 'repo:o@x/r', 'repo:o/r\n', None):
+        with pytest.raises(RepoError, match='did not say'):
+            await ask({'use_default': True, 'sub_claim_prefix': wrong})
+
+
 async def test_github_dispatch_on_the_default_branch_and_map_workflow_runs(fake_hosts):
     hosts = fake_hosts({
         'GET /repos/o/r/actions/workflows/cloudhop.yml/runs': {'workflow_runs': [{'id': 1, 'display_title': 'cloudhop deploy aws', 'status': 'queued', 'conclusion': None, 'html_url': 'u', 'run_started_at': 't'}]},
