@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from .. import agent, db, mcp_client
 from ..analyze import analyze_files
-from ..errors import RepoError
+from ..errors import RepoError, Unreachable
 from ..generate import CLOUD_TITLES, bootstrap_for, cloud_config, deploy_issues, install_files, trust_for, validate_cloud_input
 from ..github import fetch_manifests, parse_repo
 from .. import hosting
@@ -23,7 +23,10 @@ from ..providers import ADAPTERS, credentials_for, parse_repo_for, provider_of, 
 from ..store import decrypt_with_env, next_state, public_project, random_token, report_data, sha256, summarize_checks, uptime_summary
 from ..timeutil import js_round, now_ms
 from .moves import move_summary, platform_accounts, platform_token, set_hosting
-from ..web import ACTIONS, CLOUDS, DAY, HOUR, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, RESERVE_MS, SSLIP_URL, STATE_EVENTS, Session, check_repo_allowed, check_still_allowed, code_access, env, get_row, install_description, parse_credits, project_access, read_json
+from ..web import (
+    ACTIONS, CLOUDS, DAY, HOUR, INSTALL_RESERVE_MS, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, REPO_INFO_SECONDS, RESERVE_MS, RUNS_SECONDS, SSLIP_URL, STATE_EVENTS,
+    Session, check_repo_allowed, check_still_allowed, code_access, env, forget_runs, get_row, install_description, parse_credits, project_access, read_json, remembered,
+)
 
 router = APIRouter()
 
@@ -252,8 +255,9 @@ async def create_project(request: Request, session=Session):
     report_token = random_token()
     kind = 'platform' if body.get('kind') == 'platform' else 'cloud'
     # A new project has no servers yet; reports add them as they are applied.
-    db.run("INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at, servers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]')",
-           project_id, user_id, provider, name, account['id'], sha256(report_token), kind, now_ms())
+    if not db.run("INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at, servers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]') "
+                  'ON CONFLICT (user_id, repo) DO NOTHING', project_id, user_id, provider, name, account['id'], sha256(report_token), kind, now_ms()):
+        raise RepoError(409, 'That repo is already added')  # Another server process added it since the check above.
     # Shown once. Only its hash is stored.
     return {'id': project_id, 'repo': name, 'reportToken': report_token}
 
@@ -307,7 +311,9 @@ async def project_status(project_id: str, session=Session):
         try:
             adapter, cred = await code_access(row)
             # Asked together: this page polls, and one after the other doubles its wait.
-            info, listed = await asyncio.gather(adapter.repo_info(cred, row['repo']), adapter.runs(cred, row['repo']), return_exceptions=True)
+            info, listed = await asyncio.gather(
+                remembered('info', REPO_INFO_SECONDS, row, lambda: adapter.repo_info(cred, row['repo'])),
+                remembered('runs', RUNS_SECONDS, row, lambda: adapter.runs(cred, row['repo'])), return_exceptions=True)
             if isinstance(info, BaseException):
                 raise info
             renamed = info['repo'] if info['repo'].lower() != row['repo'].lower() else None
@@ -431,10 +437,23 @@ async def connect_cloud(project_id: str, cloud: str, request: Request, session=S
 @router.post('/api/projects/{project_id}/install')
 async def install(project_id: str, session=Session):
     user_id = session['user']['id']
-    row = get_row('projects', project_id, user_id)
-    clouds = json.loads(row['clouds'])
-    if not clouds:
+    if get_row('projects', project_id, user_id)['clouds'] == '{}':
         raise RepoError(400, 'Connect a cloud first')
+    # Reserve in one statement: installs sent together (a double click, a second tab) would each open a pull request,
+    # because none of them sees the others' yet.
+    started = now_ms()
+    if not db.run('UPDATE projects SET installing_at = ? WHERE id = ? AND user_id = ? AND (installing_at IS NULL OR installing_at < ?)',
+                  started, project_id, user_id, started - INSTALL_RESERVE_MS):
+        raise RepoError(409, 'Cloudhop is already installing in this repo. Wait a minute, then refresh the page.')
+    try:
+        # Read after reserving, so it holds the pull request an install that just finished has opened.
+        return await install_in_repo(get_row('projects', project_id, user_id))
+    finally:
+        db.run('UPDATE projects SET installing_at = NULL WHERE id = ? AND installing_at = ?', project_id, started)
+
+
+async def install_in_repo(row):
+    clouds = json.loads(row['clouds'])
     adapter, cred, info = await project_access(row)
     manifests = await read_manifests(adapter, cred, row['repo'], info)
     service_map = analyze_files(manifests['files'])
@@ -449,6 +468,8 @@ async def install(project_id: str, session=Session):
     async def protect_and_describe():
         try:
             await adapter.protect_environment(cred, row['repo'], info)
+        except Unreachable:
+            raise  # Trying again can still protect it. The note is for repos where Cloudhop may not.
         except RepoError:
             notes.append(f"Cloudhop could not protect the `cloudhop` environment. In repo Settings > Environments > cloudhop, limit deployment branches to {info['defaultBranch']}. "
                          'Without that, anyone who can push a branch can use your cloud access.')
@@ -463,9 +484,9 @@ async def install(project_id: str, session=Session):
         finally:
             await asyncio.gather(described, return_exceptions=True)  # Never leave it running, or its error unread.
     else:
-        pr_url = await adapter.open_change_request(*change, install_description(row['provider'], notes))
+        pr_url = await adapter.open_change_request(*change, install_description(row['provider'], notes), previous=row['pr_url'])
     portability = portability_report(service_map)['worst']
-    db.run('UPDATE projects SET pr_url = ?, portability = ? WHERE id = ? AND user_id = ?', pr_url, portability, project_id, user_id)
+    db.run('UPDATE projects SET pr_url = ?, portability = ? WHERE id = ? AND user_id = ?', pr_url, portability, row['id'], row['user_id'])
     return {'prUrl': pr_url, 'portability': portability, 'reachable': not re.search(r'localhost|127\.0\.0\.1', cloudhop_url)}
 
 
@@ -517,6 +538,8 @@ async def run_action(project_id: str, request: Request, session=Session):
     except Exception:
         db.run("UPDATE runs SET status = 'failed' WHERE id = ?", request_id)
         raise
+    finally:
+        forget_runs(row)
     # Audit trail: who approved what, shown in the project's history. The same write counts the server the run may create.
     requested = {'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}
     # `row` is from before the awaits above, and a report (a destroy, say) may have changed the list since: read it again
