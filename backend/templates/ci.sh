@@ -12,6 +12,10 @@ if ! need jq || ! need curl || ! need unzip || ! need git || ! need ssh || ! nee
   $SUDO apt-get update -qq
   $SUDO apt-get install -y -qq jq curl unzip git openssh-client ca-certificates gnupg >/dev/null
 fi
+if ! need git-lfs && git grep -q 'filter=lfs' -- '*.gitattributes'; then
+  $SUDO apt-get update -qq
+  $SUDO apt-get install -y -qq git-lfs >/dev/null
+fi
 cfg() { jq -r "$1" .cloudhop/config.json; }
 HAS_AWS="$(cfg '.clouds.aws != null')"
 HAS_GCP="$(cfg '.clouds.gcp != null')"

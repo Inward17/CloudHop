@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from . import net
+from .analyze import STATIC_OUTPUT
 from .errors import RepoError
 
 # Where a site can run. "move_to" marks targets Cloudhop can create today; the rest are coming soon.
@@ -514,9 +515,6 @@ class Netlify:
             if GIT_HINT.search(str(error.message)) or 'github' in str(error.message).lower():
                 raise NeedsGitAccess(NETLIFY_GIT_APP, 'Netlify', error.message) from error
             raise
-        if variables:
-            await _call('POST', f"{self.API}/accounts/{team['id']}/env?site_id={site['id']}", token,
-                        [{'key': key, 'values': [{'value': value, 'context': 'all'}], 'is_secret': False} for key, value in variables.items()])
         admin = site.get('admin_url') or 'https://app.netlify.com'
         return {'id': site['id'], 'name': site.get('name') or name, 'scope': team.get('slug'), 'accountId': team['id'], 'url': site.get('ssl_url') or site.get('url'),
                 'manageUrl': admin, 'deleteUrl': f'{admin}/configuration/general'}
@@ -524,6 +522,16 @@ class Netlify:
     async def env_names(self, token, site):
         env = await _call('GET', f"{self.API}/accounts/{site['accountId']}/env?site_id={site['id']}", token) or []
         return {item['key'] for item in env if item.get('key')}
+
+    async def set_variables(self, token, site, variables):
+        # Creating a name that exists is refused, so those are replaced one by one: running this again is safe.
+        have = await self.env_names(token, site)
+        body = {key: {'key': key, 'values': [{'value': value, 'context': 'all'}], 'is_secret': False} for key, value in variables.items()}
+        new = [item for key, item in body.items() if key not in have]
+        if new:
+            await _call('POST', f"{self.API}/accounts/{site['accountId']}/env?site_id={site['id']}", token, new)
+        for key in body.keys() & have:
+            await _call('PUT', f"{self.API}/accounts/{site['accountId']}/env/{quote(key)}?site_id={site['id']}", token, body[key])
 
     async def deploy(self, token, site, repo, branch, **_):
         build = await _call('POST', f"{self.API}/sites/{site['id']}/builds", token, {}) or {}
@@ -588,13 +596,20 @@ class Koyeb:
             'manageUrl': f"https://app.koyeb.com/services/{service['id']}", 'deleteUrl': f"https://app.koyeb.com/services/{service['id']}/settings",
         }
 
-    async def create(self, token, repo, name, settings, variables, branch=None):
-        try:
-            app = (await _call('POST', f'{self.API}/apps', token, {'name': name}) or {}).get('app') or {}
-        except PlatformError as error:
-            if re.search(r'already|exists|taken|unique', str(error.message), re.IGNORECASE):
-                raise PlatformError(409, error.code, error.message) from error
-            raise
+    # An app without a service cannot be found by repo, so a retry must reuse the app an earlier attempt made.
+    resumable = True
+
+    async def create(self, token, repo, name, settings, variables, branch=None, resume=None, progress=None):
+        app = (resume or {}).get('app')
+        if not app:
+            try:
+                app = (await _call('POST', f'{self.API}/apps', token, {'name': name}) or {}).get('app') or {}
+            except PlatformError as error:
+                if re.search(r'already|exists|taken|unique', str(error.message), re.IGNORECASE):
+                    raise PlatformError(409, error.code, error.message) from error
+                raise
+            if progress:
+                progress({'app': {'id': app['id'], 'domains': [{'name': item.get('name')} for item in app.get('domains') or []]}})
         git = {'repository': f'github.com/{repo}', 'branch': branch or 'main',
                **({'workdir': settings['rootDirectory']} if settings.get('rootDirectory') else {}),
                **({'build_command': settings['buildCommand']} if settings.get('buildCommand') else {})}
@@ -679,12 +694,15 @@ class Railway:
             if progress:
                 progress({'projectId': project['id'], 'environmentId': environment['id']})
         try:
-            service = (await self.gql(token, 'mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id } }', {'input': {
-                'projectId': project['id'], 'name': name, 'source': {'repo': repo}, 'branch': branch or 'main', 'variables': variables or {}}}))['serviceCreate']
+            service = {'id': resume['serviceId']} if resume and resume.get('serviceId') else (
+                await self.gql(token, 'mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id } }', {'input': {
+                    'projectId': project['id'], 'name': name, 'source': {'repo': repo}, 'branch': branch or 'main', 'variables': variables or {}}}))['serviceCreate']
         except PlatformError as error:
             if GIT_HINT.search(str(error.message)) or 'github' in str(error.message).lower():
                 raise NeedsGitAccess(RAILWAY_GIT_APP, 'Railway', error.message) from error
             raise
+        if progress:
+            progress({'projectId': project['id'], 'environmentId': environment['id'], 'serviceId': service['id']})
         update = {key: settings[field] for key, field in (('rootDirectory', 'rootDirectory'), ('buildCommand', 'buildCommand')) if settings.get(field)}
         if update:
             await self.gql(token, 'mutation($serviceId: String!, $environmentId: String!, $input: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input) }',
@@ -765,14 +783,16 @@ class Heroku:
             if re.search(r'taken|already|exists', str(error.message), re.IGNORECASE):
                 raise PlatformError(409, error.code, error.message) from error
             raise
-        if variables:
-            await _call('PATCH', f"{self.API}/apps/{app['name']}/config-vars", token, dict(variables), headers=HEROKU_HEADERS)
         manage = f"https://dashboard.heroku.com/apps/{app['name']}"
         return {'id': app['name'], 'name': app['name'], 'scope': app.get('id'), 'url': (app.get('web_url') or '').rstrip('/') or None,
                 'manageUrl': manage, 'deleteUrl': f'{manage}/settings'}
 
     async def env_names(self, token, site):
         return set(await _call('GET', f"{self.API}/apps/{site['id']}/config-vars", token, headers=HEROKU_HEADERS) or {})
+
+    async def set_variables(self, token, site, variables):
+        # A step of its own, so a failed write is tried again on the same (paid) app. It replaces by name.
+        await _call('PATCH', f"{self.API}/apps/{site['id']}/config-vars", token, dict(variables), headers=HEROKU_HEADERS)
 
     async def deploy(self, token, site, repo, branch, archive=None, **_):
         if not archive:
@@ -1029,11 +1049,14 @@ class Northflank:
             'runtimeEnvironment': {'PORT': str(self.PORT), **variables},
         }
         try:
-            service = (await _call('POST', f'{self.API}/projects/{project_id}/services/combined', token, body) or {}).get('data') or {}
+            service = {'id': resume['serviceId']} if resume and resume.get('serviceId') else (
+                await _call('POST', f'{self.API}/projects/{project_id}/services/combined', token, body) or {}).get('data') or {}
         except PlatformError as error:
             if GIT_HINT.search(str(error.message)) or 'github' in str(error.message).lower():
                 raise NeedsGitAccess(NORTHFLANK_GIT_APP, 'Northflank', error.message) from error
             raise
+        if progress:
+            progress({'projectId': project_id, 'serviceId': service['id']})
         manage = f"https://app.northflank.com/s/project/{project_id}/services/{service['id']}"
         # Creating the service starts its first build; firstDeploy marks it to be followed once.
         return {'id': service['id'], 'name': name, 'scope': project_id, 'url': await self.public_url(token, project_id, service['id']),
@@ -1442,18 +1465,31 @@ SITES = {'cloudflare_pages': CloudflarePages(), 'vercel': Vercel(), 'render': Re
          'northflank': Northflank(), 'do_apps': DigitalOceanApps(), 'github_pages': GitHubPages(), 'coolify': Coolify()}
 
 
+# ponytail: names countries sell domains under (example.co.uk), not the whole Public Suffix List. A rarer one reads as a
+# subdomain; use the list itself if that comes up.
+SECOND_LEVELS = {'ac', 'co', 'com', 'edu', 'go', 'gob', 'gov', 'govt', 'ltd', 'mil', 'ne', 'net', 'or', 'org', 'plc', 'sch'}
+
+
+def split_domain(domain):
+    """The record name and the zone it goes in: ('@', 'example.co.uk'), ('a.b', 'example.com')."""
+    labels = domain.split('.')
+    size = 3 if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in SECOND_LEVELS else 2
+    return '.'.join(labels[:-size]) or '@', '.'.join(labels[-size:])
+
+
 def dns_records_for(platform, domain):
     """The DNS record a domain needs to point at a platform. Apex domains get an A record, others a CNAME."""
-    apex = domain.count('.') == 1
+    name = split_domain(domain)[0]
+    apex = name == '@'
     if platform == 'vercel':
-        return [{'type': 'A', 'name': '@', 'content': '76.76.21.21'}] if apex else [{'type': 'CNAME', 'name': domain.split('.')[0], 'content': 'cname.vercel-dns.com'}]
+        return [{'type': 'A', 'name': '@', 'content': '76.76.21.21'}] if apex else [{'type': 'CNAME', 'name': name, 'content': 'cname.vercel-dns.com'}]
     raise RepoError(400, 'Moving a domain to this platform is not supported yet')
 
 
 async def cloudflare_dns_plan(token, domain, records):
     """What changing DNS on Cloudflare would do: which existing records get replaced. Changes nothing."""
     api = CloudflarePages.API
-    zone_name = '.'.join(domain.split('.')[-2:])
+    zone_name = split_domain(domain)[1]
     zones = (await _call('GET', f'{api}/zones?name={quote(zone_name)}', token)).get('result') or []
     if not zones:
         return {'managedHere': False, 'records': records, 'note': f'{zone_name} is not on Cloudflare DNS. Change the record where the domain is registered.'}
@@ -1464,10 +1500,15 @@ async def cloudflare_dns_plan(token, domain, records):
 
 def static_site_settings(service_map):
     """Build settings for a static site found in the repo (Vite, Astro, Create React App and the like), or None."""
-    site = next((service for service in service_map['services'] if service['kind'] == 'static'), None)
+    site = next((service for service in service_map['services'] if service['kind'] == 'static' and service['framework'] != 'HTML'), None)
     if not site:
         return None
-    return {'buildCommand': 'npm run build', 'outputDirectory': 'build' if site.get('framework') == 'Create React App' else 'dist',
+    output, after = STATIC_OUTPUT.get(site.get('framework'), 'dist'), None
+    if not output:
+        # Angular builds into dist/<project>/browser, so the build copies the folder with the page to a known place.
+        output = 'cloudhop-site'
+        after = f'cp -r "$(dirname "$(find dist -name index.html | head -1)")" {output}'
+    return {'buildCommand': 'npm run build', 'outputDirectory': output, 'afterBuild': after,
             'rootDirectory': None if site['path'] == '.' else site['path'], 'framework': None}
 
 
@@ -1504,6 +1545,8 @@ def move_plan(repo, source, target_platform, stored_secret_names, detected=None,
         filled.append('rootDirectory')
     for key in filled:
         settings[key] = detected[key]
+    if 'outputDirectory' in filled and detected.get('afterBuild'):
+        settings['buildCommand'] += f" && {detected['afterBuild']}"
     if filled:
         where = f" in {settings['rootDirectory']}/" if settings.get('rootDirectory') else ''
         reason = 'No current site to copy from' if not source else 'The current site leaves these to its framework'

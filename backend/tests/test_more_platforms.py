@@ -59,6 +59,7 @@ def netlify_routes(sites=()):
         f'GET {NETLIFY}/deploys/dep1': {'state': 'ready'},
         f'PUT {NETLIFY}/sites/site9/disable': '',
         f'POST {NETLIFY}/accounts/acc1/env': [],
+        f'GET {NETLIFY}/accounts/acc1/env?site_id=site1': [],
         f'GET {NETLIFY}/accounts/acc1/env': [{'key': 'API_URL', 'values': [{'value': 'https://api.example.com', 'context': 'all'}], 'is_secret': False},
                                              {'key': 'PREVIEW_ONLY', 'values': [{'value': 'x', 'context': 'deploy-preview'}], 'is_secret': False},
                                              {'key': 'STRIPE_KEY', 'values': [], 'is_secret': True}],

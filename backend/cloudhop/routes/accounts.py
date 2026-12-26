@@ -27,13 +27,19 @@ def list_accounts(session=Session):
     accounts = [public_account(row) for row in db.all('SELECT * FROM accounts WHERE user_id = ? ORDER BY created_at DESC', user_id)]
     projects = [public_project(row) for row in db.all('SELECT * FROM projects WHERE user_id = ?', user_id)]
 
-    # Code accounts are linked by id; cloud accounts by the account or project the setup file targets.
-    def count(account):
+    # Code accounts are linked by id, platform accounts by the sites that run there, and cloud accounts by the account or
+    # project the setup file targets.
+    def using(account):
         if account['kind'] in CLOUDS:
-            return len(projects_using_cloud(account, projects))
-        return sum(1 for project in projects if project['accountId'] == account['id'])
-    return {'accounts': [{**account, 'projects': count(account), 'needsReconnect': needs_reconnect({**account, 'data': json.dumps(account['data'])})} for account in accounts],
+            return projects_using_cloud(account, projects)
+        return [project for project in projects if project['accountId'] == account['id'] or account['id'] in site_accounts(project)]
+    return {'accounts': [{**account, 'projects': len(used := using(account)), 'usedBy': [project['repo'] for project in used], 'needsReconnect': needs_reconnect({**account, 'data': json.dumps(account['data'])})} for account in accounts],
             'methods': login_methods(env)}
+
+
+def site_accounts(project):
+    """The platform accounts that hold a project's current and earlier site."""
+    return {site['accountId'] for site in (project['hosting'].get('current'), project['hosting'].get('previous')) if site and site.get('accountId')}
 
 
 @router.post('/api/accounts', status_code=201)
@@ -123,11 +129,15 @@ async def create_account(request: Request, session=Session):
 
 
 @router.delete('/api/accounts/{account_id}')
-def delete_account(account_id: str, session=Session):
+def delete_account(account_id: str, confirm: bool = False, session=Session):
     user_id = session['user']['id']
-    get_row('accounts', account_id, user_id)
+    account = get_row('accounts', account_id, user_id)
     if db.one('SELECT COUNT(*) AS n FROM projects WHERE account_id = ? AND user_id = ?', account_id, user_id)['n'] > 0:
         raise RepoError(409, 'Projects still use this account. Remove them first.')
+    # Taking a token back is always allowed, but not by surprise: without it these sites can no longer be paused or moved.
+    sites = [row['repo'] for row in db.all('SELECT * FROM projects WHERE user_id = ?', user_id) if account['id'] in site_accounts(public_project(row))]
+    if sites and not confirm:
+        raise RepoError(409, f"{', '.join(sites)} {'runs' if len(sites) == 1 else 'run'} on this account. Without it Cloudhop cannot pause or move {'that site' if len(sites) == 1 else 'those sites'}.")
     db.run('DELETE FROM accounts WHERE id = ? AND user_id = ?', account_id, user_id)
     return {'ok': True}
 

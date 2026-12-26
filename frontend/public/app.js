@@ -95,6 +95,7 @@ const NS = 'http://www.w3.org/2000/svg';
 let user = null;
 let methods = {};
 let pollTimer = null;
+let pollRefresh = null;
 let toastTimer = null;
 let projectsCache = [];
 let currentProject = null;
@@ -217,6 +218,8 @@ function showToast(message, kind = 'error') {
   // Native replaceChildren turns null into a "null" text node, so the button is added only for errors.
   toast.replaceChildren(text('span', message ?? ''));
   if (error) toast.append(el('button', { type: 'button', className: 'toast-close', ariaLabel: 'Dismiss', onclick: () => { toast.hidden = true; } }, icon('x', 14)));
+  // An open dialog covers (and disables) the page behind it, so the note goes inside the dialog.
+  (document.querySelector('dialog[open]') ?? document.body).append(toast);
   toast.hidden = !message;
   if (message && !error) toastTimer = setTimeout(() => { toast.hidden = true; }, 7000);
 }
@@ -273,13 +276,14 @@ function copyButton(value) {
 function confirmDialog(title, message, actionLabel) {
   return new Promise((resolve) => {
     const dialog = el('dialog');
-    const done = (answer) => { dialog.close(); dialog.remove(); resolve(answer); };
+    const done = (answer) => { dialog.close(); document.body.append(toast); dialog.remove(); resolve(answer); };
     dialog.append(el('div', { className: 'stack' },
       el('div', { className: 'row' }, el('div', { className: 'icon-box warn' }, icon('alert', 18)), text('h2', title, 'grow')),
       text('p', message, 'muted'),
       el('div', { className: 'row' },
         el('button', { type: 'button', className: 'danger', onclick: () => done(true) }, actionLabel),
-        el('button', { type: 'button', className: 'ghost', onclick: () => done(false) }, 'Cancel'))));
+        // Focus starts on Cancel, so a stray Enter never confirms.
+        el('button', { type: 'button', className: 'ghost', autofocus: true, onclick: () => done(false) }, 'Cancel'))));
     dialog.addEventListener('cancel', () => done(false));
     document.body.append(dialog);
     dialog.showModal();
@@ -337,6 +341,10 @@ const EVENTS = {
   agent_read: ['search', '', (event) => `Agent (${event.task}) used ${event.tools?.length ? event.tools.map((call) => call.tool).join(', ') : 'no tools'}${event.by ? ` for ${event.by}` : ''}`],
   access: ['key', 'info', (event) => `Checked what Cloudhop may do on ${CLOUD_NAMES[event.cloud]}`],
   report: ['wallet', '', (event) => `Costs and server data refreshed from ${CLOUD_NAMES[event.cloud]}`],
+  run_failed: ['alert', 'bad', (event) => `${(ACTION_NAMES[event.action] ?? 'the action').replace(/^an? |^the /, '').replace(/^./, (letter) => letter.toUpperCase())} on ${CLOUD_NAMES[event.cloud]} failed${event.restored ? '. The version that ran before is back' : ''}`],
+  report_ignored: ['alert', 'warn', (event) => `Ignored a late result from ${CLOUD_NAMES[event.cloud] ?? 'the pipeline'}. ${event.reason ?? ''}`],
+  outage: ['alert', 'bad', (event) => `Site stopped answering${event.status ? ` (${event.status})` : ''}`],
+  recovered: ['activity', 'ok', () => 'Site is answering again'],
   report_token_rotated: ['key', '', (event) => `${event.by} issued a new report token`],
   hosting_found: ['search', 'info', (event) => `Found it running on ${CLOUD_NAMES[event.platform] ?? event.platform} as ${event.name}`],
   move_started: ['swap', 'info', (event) => `${event.by} approved a move to ${CLOUD_NAMES[event.to] ?? event.to}`],
@@ -358,8 +366,22 @@ function feed(events, showRepo = false) {
 
 /* App frame: dark navigation rail and light workspace. */
 
-function setPage(section, ...nodes) {
+// Asks again every 15 seconds, but only while the tab can be seen: each time can cost a GitHub call, and people leave tabs open.
+function startPoll(refresh) {
+  pollRefresh = () => { if (!document.hidden) refresh(); };
+  pollTimer = setInterval(pollRefresh, 15000);
+}
+
+function stopPoll() {
   clearInterval(pollTimer);
+  pollRefresh = null;
+}
+
+// Back in view: show what is new now, not at the next poll.
+document.addEventListener('visibilitychange', () => pollRefresh?.());
+
+function setPage(section, ...nodes) {
+  stopPoll();
   document.body.classList.remove('nav-open');
   // The page eases in when the user arrives on it (or it replaces its loading placeholder), not when it redraws in
   // place after an action or a refresh.
@@ -461,8 +483,9 @@ async function openPalette() {
       ...quickActions(project).map((quick) => ({ iconName: quick.iconName, label: `${quick.label}: ${project.repo.split('/')[1]}`, hint: 'Action', run: () => propose(project, quick.command) })),
     ] : []),
   ];
-  const input = el('input', { placeholder: 'Search projects and actions', autocomplete: 'off', ariaLabel: 'Search' });
-  const list = el('ul', { className: 'palette-list', role: 'listbox' });
+  const input = el('input', { placeholder: 'Search projects and actions', autocomplete: 'off', ariaLabel: 'Search', role: 'combobox', ariaExpanded: 'true', ariaAutoComplete: 'list' });
+  input.setAttribute('aria-controls', 'palette-list');
+  const list = el('ul', { id: 'palette-list', className: 'palette-list', role: 'listbox', ariaLabel: 'Results' });
   let matches = items;
   let selected = 0;
   const choose = (item) => {
@@ -475,8 +498,12 @@ async function openPalette() {
     matches = items.filter((item) => item.label.toLowerCase().includes(query));
     selected = Math.min(selected, Math.max(matches.length - 1, 0));
     list.replaceChildren(...(matches.length
-      ? matches.map((item, index) => el('li', { role: 'option', ariaSelected: String(index === selected), onclick: () => choose(item) }, icon(item.iconName, 16), text('span', item.label), text('small', item.hint)))
+      ? matches.map((item, index) => el('li', { id: `palette-${index}`, role: 'option', ariaSelected: String(index === selected), onclick: () => choose(item) }, icon(item.iconName, 16), text('span', item.label), text('small', item.hint)))
       : [text('li', 'Nothing found', 'muted')]));
+    // Focus stays in the search box; this tells a screen reader which result the arrows are on.
+    if (matches.length) input.setAttribute('aria-activedescendant', `palette-${selected}`);
+    else input.removeAttribute('aria-activedescendant');
+    list.children[selected]?.scrollIntoView({ block: 'nearest' });
   };
   input.oninput = () => { selected = 0; draw(); };
   input.onkeydown = (event) => {
@@ -519,7 +546,7 @@ function takeReturn() {
 }
 
 function renderGate(denied = false) {
-  clearInterval(pollTimer);
+  stopPoll();
   const parts = [];
   if (denied) parts.push(notice('That GitHub account is not allowed on this Cloudhop yet. Ask the owner to add it to ALLOWED_GITHUB_USERS.'));
   if (methods.github) parts.push(el('button', { type: 'button', className: 'github', onclick: () => { location.href = '/api/auth/github'; } }, icon('github', 18), 'Continue with GitHub'));
@@ -697,8 +724,12 @@ function accountsTable(accounts, openAdd) {
     el('tbody', {}, ...accounts.map((account) => {
       const remove = el('button', { className: 'plain small', ariaLabel: `Remove ${account.label}`, title: 'Remove' }, icon('trash', 15));
       remove.onclick = action(remove, async () => {
-        if (!(await confirmDialog(`Remove ${account.label}?`, 'Cloudhop forgets this account. Nothing in your code host or cloud is changed.', 'Remove'))) return;
-        await api(`/accounts/${account.id}`, { method: 'DELETE' });
+        // A cloud deploys without the saved account. A site can no longer be managed without its own.
+        const sites = CLOUDS.includes(account.kind) ? [] : account.usedBy ?? [];
+        const message = sites.length ? `${sites.join(', ')} ${sites.length === 1 ? 'uses' : 'use'} this account. Without it Cloudhop can no longer pause or move ${sites.length === 1 ? 'it' : 'them'}. The sites themselves stay up.`
+          : 'Cloudhop forgets this account. Nothing in your code host or cloud is changed.';
+        if (!(await confirmDialog(`Remove ${account.label}?`, message, 'Remove'))) return;
+        await api(`/accounts/${account.id}${sites.length ? '?confirm=true' : ''}`, { method: 'DELETE' });
         showToast('Account removed.', 'info');
         await renderAccounts();
       });
@@ -1091,7 +1122,7 @@ async function renderProfile() {
     me.viaGithub ? el('button', { className: 'ghost', onclick: () => window.open(`https://github.com/${encodeURIComponent(me.login)}`, '_blank', 'noopener') }, icon('github', 15), 'GitHub profile') : null);
 
   const [nameLabel, nameInput] = field('Display name', { required: true, value: me.name ?? '', maxLength: 80, autocomplete: 'name' });
-  const [emailLabel, emailInput] = field('Email for alerts', { type: 'email', value: me.email ?? '', maxLength: 254, autocomplete: 'email' }, 'Optional. Used only to contact you about your deployments.');
+  const [emailLabel, emailInput] = field('Email', { type: 'email', value: me.email ?? '', maxLength: 254, autocomplete: 'email' }, 'Optional. Cloudhop does not send alerts yet: outages and failed runs show in each project\'s activity.');
   const save = el('button', {}, 'Save changes');
   const details = el('form', { className: 'card stack' }, cardHead('Your details', me.viaGithub ? 'Your GitHub username and picture update each time you sign in.' : null), el('div', { className: 'fields' }, nameLabel, emailLabel), el('div', {}, save));
   details.onsubmit = action(save, async () => {
@@ -1386,6 +1417,7 @@ function projectHeader(project, tab) {
         deploy ? el('button', { onclick: () => propose(project, deploy.command) }, icon('rocket', 15), deploy.label) : null,
       ].filter(Boolean),
     }),
+    project.renamedTo ? notice(`This repo is now called ${project.renamedTo}. Cloud sign-in still expects ${project.repo}, so deploys will be refused. Rename the repo back, or add it as a new project.`) : null,
     project.kind === 'platform'
       ? el('nav', { className: 'tabs', ariaLabel: 'Project' }, tabLink('hosting', 'cloud', 'Hosting'), tabLink('metrics', 'gauge', 'Metrics'), tabLink('logs', 'activity', 'Logs'))
       : el('nav', { className: 'tabs', ariaLabel: 'Project' },
@@ -1405,11 +1437,12 @@ function routeCard(project) {
     if (live) state = pill('Live', 'ok');
     else if (standby) state = pill('Standby', 'warn');
     else if (connected) state = pill('Connected', 'info');
+    const billing = !live && (standby || project.servers?.includes(cloud));
     // A short pill fits the narrow card; the billing warning gets its own line instead of stretching it.
     return el('div', { className: `node ${live ? 'live' : ''} ${connected ? '' : 'off'}` },
       el('div', { className: 'node-name' }, icon('cloud', 17), CLOUD_NAMES[cloud]),
       el('div', {}, state),
-      standby ? text('div', 'Still billing until you remove it', 'small warn-note') : null,
+      billing ? text('div', 'Still billing until you remove it', 'small warn-note') : null,
       text('div', project.clouds[cloud]?.region ?? 'No account yet', 'muted small mono'));
   };
   const used = CLOUDS.filter((cloud) => project.clouds[cloud]);
@@ -1419,13 +1452,13 @@ function routeCard(project) {
       notice(el('span', {}, 'No cloud connected to this project. ', el('a', { href: `#/p/${project.id}/setup` }, 'Go to Setup')), 'info'));
   }
   // The route shows where the app runs and its standby; with more clouds connected, the rest are listed below it.
-  const ordered = [...new Set([project.active, project.previous, ...used].filter((cloud) => cloud && project.clouds[cloud]))];
+  const ordered = [...new Set([project.active, project.previous, ...(project.servers ?? []), ...used].filter((cloud) => cloud && project.clouds[cloud]))];
   const [first, second, ...rest] = ordered;
   const nodes = second ? [node(first), el('div', { className: `route-line ${project.active ? `active ${project.active === first ? 'left' : 'right'}` : ''}` }), node(second)] : [node(first)];
   return el('section', { className: 'card stack' },
     cardHead('Where it runs', 'Your app runs in your own cloud account.'),
     el('div', { className: second ? 'route' : '', ariaLabel: project.active ? `Live on ${CLOUD_NAMES[project.active]}` : 'Not deployed' }, ...nodes),
-    rest.length ? text('p', `Also connected: ${rest.map((cloud) => CLOUD_NAMES[cloud]).join(', ')}.`, 'muted small') : null);
+    rest.length ? text('p', `Also connected: ${rest.map((cloud) => `${CLOUD_NAMES[cloud]}${project.servers?.includes(cloud) ? ' (its old server still bills)' : ''}`).join(', ')}.`, 'muted small') : null);
 }
 
 function actionsCard(project, afterRun) {
@@ -1496,18 +1529,42 @@ function healthCards(data) {
   ];
 }
 
+// Redraws part of a page without taking the keyboard user's place away: the same button or link gets the focus again.
+// `draw` may return the element that replaced `box`.
+function keepFocus(box, draw) {
+  const places = (node) => [...node.querySelectorAll('h1, a, button, input')];
+  const held = box.contains(document.activeElement) ? document.activeElement : null;
+  const index = places(box).indexOf(held);
+  const after = places(draw() ?? box);
+  if (!held) return;
+  const target = after.find((node) => node.textContent === held.textContent && node.tagName === held.tagName) ?? after[index];
+  if (target?.tagName === 'H1') target.tabIndex = -1;
+  target?.focus({ preventScroll: true });
+}
+
 async function renderOverview(data) {
   const { project } = data;
   const live = el('div', { className: 'stack' }, healthCards(data));
+  let shown = project;
+  let [head, ...rest] = projectHeader(project, 'overview');
+  // What the header shows. It is redrawn only when that changes, such as after a switch.
+  const headKey = (item) => JSON.stringify([item.active, item.url, item.move, item.prUrl, Object.keys(item.clouds)]);
   const refresh = async () => {
     try {
-      live.replaceChildren(...healthCards(await api(`/projects/${project.id}/status`)));
+      const fresh = await api(`/projects/${project.id}/status`);
+      keepFocus(live, () => live.replaceChildren(...healthCards(fresh)));
+      if (headKey(fresh.project) !== headKey(shown)) {
+        const [next] = projectHeader(fresh.project, 'overview');
+        keepFocus(head, () => { head.replaceWith(next); head = next; return next; });
+        projectsCache = projectsCache.map((item) => (item.id === project.id ? { ...item, ...fresh.project } : item));
+      }
+      shown = fresh.project;
     } catch (error) {
       if (!error.quiet) showToast(error.message);
     }
   };
-  setPage('projects', ...projectHeader(project, 'overview'), live, askCard(project, () => setTimeout(refresh, 4000)));
-  pollTimer = setInterval(refresh, 15000);
+  setPage('projects', head, ...rest, live, askCard(project, () => setTimeout(refresh, 4000)));
+  startPoll(refresh);
 }
 
 /* Project: metrics */
@@ -1598,7 +1655,7 @@ async function renderMetrics(data, range = '24h') {
     metrics.costs.length ? Charts.dataTable(['Date', 'Cloud', 'Month to date'], metrics.costs.map((cost) => [new Date(cost.at).toLocaleString(), CLOUD_NAMES[cost.cloud], money(cost.amount, cost.currency)])) : null);
 
   const [healthLabel, healthInput] = field('Path to check', { value: project.healthPath ?? '/', spellcheck: false, autocomplete: 'off', placeholder: '/health' },
-    'Must start with /. Only 2xx and 3xx answers count as up, so a login page or 404 shows as down.');
+    'Must start with /. Only 2xx and 3xx answers count as up, so a login page or 404 shows as down. A deploy also waits for this page to answer, and goes back to the old version if it does not.');
   const saveHealth = el('button', { type: 'submit', className: 'ghost' }, 'Save');
   const healthForm = el('form', { className: 'stack tight' }, healthLabel, el('div', {}, saveHealth));
   healthForm.onsubmit = action(saveHealth, async () => {
@@ -1646,9 +1703,12 @@ async function renderMetrics(data, range = '24h') {
 /* Project: deployments */
 
 function runPill(run) {
+  if (run.status === 'waiting') return pill('Waiting for approval', 'warn');
+  if (run.status === 'queued') return pill('Waiting to start', 'warn');
   if (run.status !== 'completed') return pill('Running', 'warn run');
   if (run.conclusion === 'success') return pill('Succeeded', 'ok');
   if (run.conclusion === 'failure') return pill('Failed', 'bad');
+  if (run.conclusion === 'cancelled') return pill('Cancelled');
   return pill(run.conclusion ?? run.status);
 }
 
@@ -1716,9 +1776,9 @@ function renderInfrastructure(data) {
       return el('section', { className: 'card empty' }, el('div', { className: 'empty-art' }, icon('cloud', 26)),
         text('h2', `${CLOUD_NAMES[cloud]} not connected`), el('a', { href: `#/p/${project.id}/setup` }, 'Connect in Setup'));
     }
-    const state = project.active === cloud ? pill('Live', 'ok') : project.previous === cloud ? pill('Standby, still billing', 'warn') : pill('No app running');
+    const state = project.active === cloud ? pill('Live', 'ok') : project.previous === cloud ? pill('Standby, still billing', 'warn') : project.servers?.includes(cloud) ? pill('Server still billing', 'warn') : pill('No app running');
     const details = CLOUD_DETAILS[cloud](config);
-    const hasApp = project.active === cloud || project.previous === cloud;
+    const hasApp = project.active === cloud || project.previous === cloud || project.servers?.includes(cloud);
     return el('section', { className: 'card stack' },
       el('div', { className: 'row between' }, el('div', { className: 'node-name' }, icon('cloud', 17), CLOUD_NAMES[cloud]), state),
       el('dl', { className: 'detail-list' }, ...details.flatMap(([key, value]) => [text('dt', key), el('dd', {}, text('code', value))])),
@@ -1781,19 +1841,26 @@ async function renderSetup(data) {
   const connected = Object.keys(project.clouds).length > 0;
   const installed = Boolean(project.prUrl) && !runsError;
   const live = Boolean(project.active);
-  const reportToken = reportTokens.get(project.id);
-  const regenerate = el('button', { type: 'button', className: 'ghost small' }, icon('refresh', 14), reportToken ? 'Regenerate' : 'Regenerate token');
+  const tokenBox = el('div');
+  const drawToken = () => {
+    const reportToken = reportTokens.get(project.id);
+    tokenBox.replaceChildren(reportToken
+      ? el('div', { className: 'stack tight' }, el('div', { className: 'secret-box' }, text('code', reportToken), copyButton(reportToken)), notice('Save this now. It is shown only once, and only its hash is stored.'))
+      : text('p', 'Shown once when it was issued. Lets your pipeline report results back. Lost it? Regenerate a new one.', 'muted small'));
+  };
+  drawToken();
+  const regenerate = el('button', { type: 'button', className: 'ghost small' }, icon('refresh', 14), 'Regenerate token');
   regenerate.onclick = action(regenerate, async () => {
     const ok = await confirmDialog('Regenerate the report token?', 'The current token stops working right away. Put the new one in your repo secret CLOUDHOP_REPORT_TOKEN, or results from your pipeline will be refused.', 'Regenerate');
     if (!ok) return;
     const { reportToken: fresh } = await api(`/projects/${project.id}/report-token`, { method: 'POST' });
     reportTokens.set(project.id, fresh);
     showToast('New report token issued. Update the repo secret.', 'info');
-    await renderSetup(data);
+    drawToken(); // Only this box, so what is typed in the forms above stays.
   });
   const doneCount = [connected, installed, live].filter(Boolean).length;
 
-  const installButton = el('button', {}, icon('plus', 15), project.prUrl ? 'Open a new install PR' : 'Open install PR');
+  const installButton = el('button', {}, icon('plus', 15), project.prUrl ? 'Update the install PR' : 'Open install PR');
   installButton.disabled = !connected;
   const installResult = el('div', {}, project.prUrl
     ? el('p', { className: 'small' }, external(project.prUrl, 'View install PR'), text('span', installed ? '  Merged and working.' : '  Merge it to continue.', 'muted'))
@@ -1815,16 +1882,14 @@ async function renderSetup(data) {
     step(2, false, 'Add secrets to your repo', HOSTS[project.provider].secrets,
       el('div', { className: 'stack' },
         el('div', { className: 'stack tight' }, el('div', { className: 'row between' }, text('code', 'CLOUDHOP_REPORT_TOKEN'), regenerate),
-          reportToken
-            ? el('div', { className: 'stack tight' }, el('div', { className: 'secret-box' }, text('code', reportToken), copyButton(reportToken)), notice('Save this now. It is shown only once, and only its hash is stored.'))
-            : text('p', 'Shown once when it was issued. Lets your pipeline report results back. Lost it? Regenerate a new one.', 'muted small')),
+          tokenBox),
         el('div', { className: 'stack tight' }, text('code', 'CLOUDHOP_ENV'),
           text('p', 'Your app settings, as NAME=value lines. Values are used exactly as typed, including $ and #. DATABASE_URL and REDIS_URL are filled in for you.', 'muted small')),
-        project.provider === 'github' ? notice('Optional but recommended: in Settings, then Environments, add required reviewers to the cloudhop environment. Every cloud action then needs a second approval in GitHub.', 'info')
+        project.provider === 'github' ? notice('Optional but recommended: in Settings, then Environments, add required reviewers to the cloudhop environment. Every cloud action then needs a second approval in GitHub, including the daily cost refresh.', 'info')
           : project.provider === 'gitlab' ? notice('Clouds trust pipelines on your default branch only. Protect that branch so only maintainers can push to it.', 'info')
             : project.provider === 'azure' ? notice('Also create a service connection named cloudhop that uses workload identity federation, then add its id as pipeline variable CLOUDHOP_SERVICE_CONNECTION_ID.', 'info')
               : null)),
-    step(3, installed, 'Install in your repo', 'Opens a PR with deployment files. Check generated Dockerfiles, since start commands are best guesses. Open a new PR after connecting another cloud.',
+    step(3, installed, 'Install in your repo', 'Opens a PR with deployment files. Check generated Dockerfiles, since start commands are best guesses. Update the PR after connecting another cloud; if it was merged, a new one opens.',
       el('div', { className: 'stack tight' }, el('div', {}, installButton), installResult)),
     step(4, live, 'Deploy', live ? `Live on ${CLOUD_NAMES[project.active]}.` : 'Check the connection, then deploy from Overview.',
       live ? null : el('div', {}, el('a', { href: `#/p/${project.id}/overview` }, 'Go to Overview'))),
@@ -1836,10 +1901,15 @@ async function renderSetup(data) {
 function deleteProjectCard(project) {
   const [confirmLabel, confirmInput] = field(`Type ${project.repo} to confirm`, { autocomplete: 'off', spellcheck: false });
   const remove = el('button', { className: 'danger' }, icon('trash', 15), 'Delete project');
+  // Every server that still bills; null when Cloudhop cannot tell, which leaves the two it knows about.
+  const servers = (project.servers ?? [project.previous, project.active]).filter((cloud) => project.clouds[cloud]);
+  const leave = el('input', { type: 'checkbox' });
   remove.disabled = true;
-  confirmInput.oninput = () => { remove.disabled = confirmInput.value !== project.repo; };
+  const ready = () => { remove.disabled = confirmInput.value !== project.repo || (servers.length > 0 && !leave.checked); };
+  confirmInput.oninput = ready;
+  leave.onchange = ready;
   remove.onclick = action(remove, async () => {
-    await api(`/projects/${project.id}`, { method: 'DELETE', body: { confirm: confirmInput.value } });
+    await api(`/projects/${project.id}`, { method: 'DELETE', body: { confirm: confirmInput.value, leaveServers: leave.checked } });
     reportTokens.delete(project.id);
     projectsCache = [];
     showToast(`${project.repo} removed from Cloudhop.`, 'info');
@@ -1847,9 +1917,8 @@ function deleteProjectCard(project) {
   });
   const live = Object.keys(project.clouds).length > 0;
   // Servers that hold the app: standby first, since removing it is the usual way to stop paying twice.
-  const hosting = [project.previous, project.active].filter((cloud) => cloud && project.clouds[cloud]);
-  const removeServers = hosting.map((cloud) => el('button', { type: 'button', className: 'ghost', onclick: () => propose(project, `destroy ${cloud}`, () => renderProject(project.id, 'setup')) },
-    icon('trash', 15), `Remove the ${cloud === project.active ? 'live' : 'standby'} server on ${CLOUD_NAMES[cloud]}`));
+  const removeServers = [...servers].sort((a, b) => (a === project.active) - (b === project.active)).map((cloud) => el('button', { type: 'button', className: 'ghost', onclick: () => propose(project, `destroy ${cloud}`, () => renderProject(project.id, 'setup')) },
+    icon('trash', 15), `Remove the ${cloud === project.active ? 'live ' : cloud === project.previous ? 'standby ' : ''}server on ${CLOUD_NAMES[cloud]}`));
   return el('section', { className: 'card stack danger-zone' },
     cardHead('Danger zone', 'Each of these asks for approval, and removing a server asks you to type its cloud.'),
     removeServers.length ? el('div', { className: 'stack tight' }, text('h3', 'Remove servers'),
@@ -1859,6 +1928,7 @@ function deleteProjectCard(project) {
     text('p', 'Removes this project, its history and uptime data from Cloudhop. Its report token stops working.', 'muted small'),
     live ? notice(`Servers and buckets Cloudhop created in ${Object.keys(project.clouds).map((cloud) => CLOUD_NAMES[cloud]).join(', ')} are not removed and keep billing. Remove them above first if you want them gone.`) : null,
     text('p', 'Files in your repo, including the Cloudhop pipeline, stay as they are. Delete them in the repo if you no longer need them.', 'muted small'),
+    servers.length ? el('label', { className: 'log-auto' }, leave, `I will remove what still runs on ${servers.map((cloud) => CLOUD_NAMES[cloud]).join(', ')} in the cloud myself. It keeps billing until then.`) : null,
     el('div', { className: 'fields' }, confirmLabel), el('div', {}, remove));
 }
 
@@ -1868,6 +1938,7 @@ async function renderProject(id, tab) {
   if (!projectsCache.some((project) => project.id === id)) projectsCache = (await api('/projects')).projects;
   if (!onPage()) return;
   currentProject = id;
+  data.project.renamedTo = data.renamedTo;
   const current = tab ?? (data.project.active ? 'overview' : 'setup');
   if (current === 'logs') {
     renderProjectLogs(data);
@@ -2552,14 +2623,20 @@ async function route() {
         await propose(projectsCache.find((project) => project.id === parts[1]) ?? { id: parts[1] }, ask.slice(0, 200));
       }
     }
-    else await renderHome(query === 'welcome');
-  } catch (error) {
-    if (!error.quiet) showToast(error.message);
-    // A placeholder still on screen would spin forever; swap it for the error and a way to try again.
-    if (current() && root.querySelector('.skel')) {
-      setPage(section, el('div', { className: 'empty', role: 'alert' }, text('h2', 'This page did not load'), text('p', error.message || 'Try again in a moment.', 'muted'),
-        el('button', { onclick: () => route() }, icon('undo', 15), 'Try again')));
+    else if (!parts[0]) await renderHome(query === 'welcome');
+    else {
+      currentProject = null;
+      setPage('', el('div', { className: 'empty' }, el('h1', {}, 'There is no page here'), text('p', 'The link may be old or mistyped.', 'muted'), el('a', { href: '#/' }, 'Go to Home')));
     }
+  } catch (error) {
+    if (error.quiet) return;
+    // A placeholder still on screen would spin forever; swap it for the error and a way to try again.
+    // So would the page the user just left, or the logo on a first visit.
+    if (current() && (root.querySelector('.skel') || location.hash !== setPage.lastHash)) {
+      currentProject = null;
+      setPage(section, el('div', { className: 'empty', role: 'alert' }, text('h1', 'This page did not load'), text('p', error.message || 'Try again in a moment.', 'muted'),
+        el('div', { className: 'row' }, el('button', { onclick: () => route() }, icon('undo', 15), 'Try again'), el('a', { href: '#/projects' }, 'Go to Projects'))));
+    } else showToast(error.message);
   } finally {
     clearTimeout(skeletonTimer);
   }
@@ -2586,19 +2663,26 @@ function skeleton(page = 'home') {
   return el('div', { className: 'stack skeleton', ariaBusy: 'true', ariaLabel: 'Loading', role: 'status' }, ...(shapes[page] ?? shapes.home)());
 }
 
-window.addEventListener('hashchange', route);
 document.body.append(palette, proposalDialog);
 
-(async () => {
+async function start() {
   try {
-    methods = await fetch('/api/auth/methods').then((response) => response.json());
-    const me = await fetch('/api/auth/me');
+    const [offered, me] = await Promise.all([fetch('/api/auth/methods'), fetch('/api/auth/me')]);
+    if (!offered.ok || (!me.ok && me.status !== 401)) throw new Error('Backend not ready');
+    methods = await offered.json();
     if (me.ok) user = (await me.json()).user;
   } catch {
-    showToast('Cannot reach the Cloudhop backend. Is it running?');
+    // Not the sign-in screen: the user may well be signed in, and nothing is wrong with the setup.
+    const retry = el('button', {}, icon('undo', 15), 'Try again');
+    retry.onclick = action(retry, start);
+    root.replaceChildren(el('main', { className: 'empty', role: 'alert' }, text('h1', 'Cloudhop is not answering'),
+      text('p', 'It may be restarting. Your apps keep running meanwhile. Try again in a moment.', 'muted'), retry));
+    return;
   }
+  window.addEventListener('hashchange', route);
   // Back from GitHub sign-in (which lands on Home): carry on to the link that asked for it.
   const back = user ? takeReturn() : null;
   if (back) history.replaceState(null, '', back);
   route();
-})();
+}
+start();

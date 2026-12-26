@@ -144,7 +144,7 @@ async def test_github_dispatch_on_the_default_branch_and_map_workflow_runs(fake_
     info = await ADAPTERS['github'].repo_info(cred, 'o/r')
     await ADAPTERS['github'].trigger(cred, 'o/r', info, {'action': 'deploy', 'cloud': 'aws', 'source': ''})
     assert hosts.json(lambda call: call['url'].endswith('/dispatches')) == {'ref': 'main', 'inputs': {'action': 'deploy', 'cloud': 'aws', 'source': ''}}
-    assert [run['status'] for run in await ADAPTERS['github'].runs(cred, 'o/r')] == ['in_progress']
+    assert [run['status'] for run in await ADAPTERS['github'].runs(cred, 'o/r')] == ['queued']
 
 
 async def test_errors_from_any_host_become_clear_messages(fake_hosts):

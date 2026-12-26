@@ -1,5 +1,6 @@
 """Project routes: create, connect clouds, install, run actions, plain-words commands, pipeline reports."""
 
+import asyncio
 import ipaddress
 import json
 import re
@@ -11,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from .. import agent, db, mcp_client
 from ..analyze import analyze_files
-from ..errors import RepoError
+from ..errors import RepoError, Unreachable
 from ..generate import CLOUD_TITLES, bootstrap_for, cloud_config, deploy_issues, install_files, trust_for, validate_cloud_input
 from ..github import fetch_manifests, parse_repo
 from .. import hosting
@@ -22,7 +23,10 @@ from ..providers import ADAPTERS, credentials_for, parse_repo_for, provider_of, 
 from ..store import decrypt_with_env, next_state, public_project, random_token, report_data, sha256, summarize_checks, uptime_summary
 from ..timeutil import js_round, now_ms
 from .moves import move_summary, platform_accounts, platform_token, set_hosting
-from ..web import ACTIONS, CLOUDS, DAY, HOUR, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, RESERVE_MS, SSLIP_URL, STATE_EVENTS, Session, check_repo_allowed, check_still_allowed, env, get_row, install_description, parse_credits, project_access, read_json
+from ..web import (
+    ACTIONS, CLOUDS, DAY, HOUR, INSTALL_RESERVE_MS, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, REPO_INFO_SECONDS, RESERVE_MS, RUNS_SECONDS, SSLIP_URL, STATE_EVENTS,
+    Session, check_repo_allowed, check_still_allowed, code_access, env, forget_runs, get_row, install_description, parse_credits, project_access, read_json, remembered,
+)
 
 router = APIRouter()
 
@@ -41,6 +45,9 @@ async def receive_report(request: Request):
     raw = json.dumps(body, separators=(',', ':'))
     if len(raw) > 20_000:
         raise RepoError(413, 'Report too large')
+    if body['event'] == 'started':
+        # The pipeline asks this before it changes anything: the token works, and this is the path to check. Not stored.
+        return {'ok': True, 'healthPath': row['health_path'] or '/'}
     if body['event'] not in STATE_EVENTS:
         # Each 20 KB row lives REPORT_DAYS: a leaked report token must not fill the database. A pipeline sends a few
         # reports per run, so this cap is far above real use. State reports are limited by approved runs instead.
@@ -52,6 +59,8 @@ async def receive_report(request: Request):
             # refresh is never counted as done without its data saved.
             writes.append(("UPDATE runs SET status = 'reported' WHERE id = ? AND project_id = ? AND action = 'report' AND status IN ('requested', 'failed')",
                            (body['requestId'], row['id'])))
+        if body['event'] == 'run_failed' and isinstance(body.get('requestId'), str) and body['requestId']:
+            writes.append(("UPDATE runs SET status = 'failed' WHERE id = ? AND project_id = ? AND status = 'requested'", (body['requestId'], row['id'])))
         db.batch(writes)
         return {'ok': True}
     # Moving the active-cloud pointer needs the approved run this report belongs to: the newest one for the project,
@@ -63,7 +72,10 @@ async def receive_report(request: Request):
         if reason:
             db.run('INSERT INTO reports (project_id, at, event, data) VALUES (?, ?, ?, ?)', row['id'], now_ms(), 'report_ignored',
                    json.dumps({'event': 'report_ignored', 'reported': body['event'], 'cloud': body['cloud'], 'reason': reason}))
-            return {'ok': True, 'applied': False, 'reason': reason}
+            # The same report again (its first answer got lost, or the job was run again): nothing to change, nothing wrong.
+            again = reason == ALREADY_REPORTED and body['cloud'] == db.one('SELECT active FROM projects WHERE id = ?', row['id'])['active']
+            again = again or (reason == ALREADY_REPORTED and body['event'] == 'destroyed')
+            return {'ok': True, 'applied': False, 'current': again, 'reason': reason}
         row = db.one('SELECT * FROM projects WHERE id = ?', row['id'])
         following = next_state(public_project(row), {**body, 'url': deployed_url(body.get('url'))})
         db.batch([
@@ -73,6 +85,10 @@ async def receive_report(request: Request):
              (following['active'], following['previous'], following['url'], json.dumps(next_servers(billed_servers(row), body)), row['id'])),
         ])
     return {'ok': True, 'applied': True}
+
+
+MOVING_ACTIONS = tuple(sorted(set(STATE_EVENTS.values())))
+ALREADY_REPORTED = 'This run already reported.'
 
 
 def report_rejection(project_id, body):
@@ -87,10 +103,14 @@ def report_rejection(project_id, body):
     # 'from' becomes the project's previous cloud (the rollback target), so it must be the source this run was approved with.
     if body['event'] in ('switched', 'rolled_back') and body.get('from') != run['source']:
         return 'The report does not match the approved source.'
-    if db.one('SELECT 1 FROM runs WHERE project_id = ? AND at > ?', project_id, run['at']):
+    # Only a newer action that can move the app makes this report old news. A check, a cost refresh or one that failed
+    # does not, and refusing this report for those would leave Cloudhop showing the wrong cloud.
+    if db.one(f"SELECT 1 FROM runs WHERE project_id = ? AND at > ? AND status != 'failed' AND action IN ({', '.join('?' * len(MOVING_ACTIONS))})",
+              project_id, run['at'], *MOVING_ACTIONS):
         return 'A newer action was approved since this run started.'
-    if run['status'] != 'requested':
-        return 'This run already reported.'
+    # 'failed' still counts: the code host can answer an error to the start and run it anyway.
+    if run['status'] not in ('requested', 'failed'):
+        return ALREADY_REPORTED
     return None
 
 
@@ -99,6 +119,8 @@ def action_conflict(row, action, cloud, source):
     saved link. A switch copies its source's database over the target's, so from the wrong cloud it would overwrite
     live data with an old copy."""
     active, previous = row['active'], row['previous']
+    if active in hosting.PLATFORM_TARGETS and action in ('deploy', 'switch', 'rollback'):
+        return f"The app runs on {hosting.PLATFORM_TARGETS[active]['name']}. Move it on the Hosting tab."
     if action in ('switch', 'rollback') and source != active:
         return f"The app now runs on {CLOUD_TITLES[active]}, not {CLOUD_TITLES[source]}. Refresh the page and start again." if active in CLOUD_TITLES else 'The app is not running on a cloud yet. Deploy it first.'
     if action == 'rollback' and cloud != previous:
@@ -160,7 +182,7 @@ def home(session=Session):
         cost = cost_by.get(row['id']) or {}
         checks = uptime_by.get(row['id']) or {}
         return {
-            **public_project(row),
+            **project_view(row),
             'uptimePercent': checks.get('uptime'),
             'averageMs': None if checks.get('ms') is None else js_round(checks['ms']),
             'costMonthToDate': cost_amount(cost),
@@ -212,7 +234,7 @@ def spend_total(cards, cost_by):
 
 @router.get('/api/projects')
 def list_projects(session=Session):
-    return {'projects': [public_project(row) for row in db.all('SELECT * FROM projects WHERE user_id = ? ORDER BY created_at DESC', session['user']['id'])]}
+    return {'projects': [project_view(row) for row in db.all('SELECT * FROM projects WHERE user_id = ? ORDER BY created_at DESC', session['user']['id'])]}
 
 
 @router.post('/api/projects', status_code=201)
@@ -233,8 +255,9 @@ async def create_project(request: Request, session=Session):
     report_token = random_token()
     kind = 'platform' if body.get('kind') == 'platform' else 'cloud'
     # A new project has no servers yet; reports add them as they are applied.
-    db.run("INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at, servers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]')",
-           project_id, user_id, provider, name, account['id'], sha256(report_token), kind, now_ms())
+    if not db.run("INSERT INTO projects (id, user_id, provider, repo, account_id, report_hash, kind, created_at, servers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]') "
+                  'ON CONFLICT (user_id, repo) DO NOTHING', project_id, user_id, provider, name, account['id'], sha256(report_token), kind, now_ms()):
+        raise RepoError(409, 'That repo is already added')  # Another server process added it since the check above.
     # Shown once. Only its hash is stored.
     return {'id': project_id, 'repo': name, 'reportToken': report_token}
 
@@ -249,6 +272,10 @@ async def delete_project(project_id: str, request: Request, session=Session):
         raise RepoError(400, 'Type the repo name to confirm')
     if db.one("SELECT 1 FROM moves WHERE project_id = ? AND status IN ('running', 'waiting')", row['id']):
         raise RepoError(409, 'A move for this project is not finished. Finish it on the Hosting tab first, so the new site is not left untracked.')
+    servers = billed_servers(row)
+    if servers and body.get('leaveServers') is not True:
+        names = ', '.join(CLOUD_TITLES[cloud] for cloud in servers)
+        raise RepoError(409, f'This project still has a server on {names}, which keeps billing. Remove it under Danger zone first, or say that you will remove it in the cloud yourself.')
     db.batch([
         ('DELETE FROM project_secrets WHERE project_id = ?', (row['id'],)),
         ('DELETE FROM moves WHERE project_id = ?', (row['id'],)),
@@ -279,19 +306,31 @@ async def project_status(project_id: str, session=Session):
     checks = db.all('SELECT at, ok, status, ms FROM checks WHERE project_id = ? AND at > ? ORDER BY at', project_id, now_ms() - DAY)
     reports = db.all("SELECT at, event, data FROM reports WHERE project_id = ? AND event NOT IN ('move_step', 'agent_read') ORDER BY at DESC, id DESC LIMIT 20", project_id)
     events = [{**report_data(report['data']), 'at': report['at'], 'event': report['event']} for report in reports]
-    runs, runs_error = [], None
+    runs, runs_error, renamed = [], None, None
     if row['pr_url']:
         try:
-            adapter, cred, _info = await project_access(row)
-            runs = await adapter.runs(cred, row['repo'])
+            adapter, cred = await code_access(row)
+            # Asked together: this page polls, and one after the other doubles its wait.
+            info, listed = await asyncio.gather(
+                remembered('info', REPO_INFO_SECONDS, row, lambda: adapter.repo_info(cred, row['repo'])),
+                remembered('runs', RUNS_SECONDS, row, lambda: adapter.runs(cred, row['repo'])), return_exceptions=True)
+            if isinstance(info, BaseException):
+                raise info
+            renamed = info['repo'] if info['repo'].lower() != row['repo'].lower() else None
+            if isinstance(listed, BaseException):
+                raise listed
+            runs = listed
         except RepoError as error:
             runs_error = error.message
+    cost = db.one("SELECT at, data FROM reports WHERE project_id = ? AND event = 'report' ORDER BY at DESC, id DESC LIMIT 1", project_id)
     return {
-        'project': public_project(row),
+        'project': project_view(row),
+        # The code host's new name for the repo. Everything but cloud sign-in goes on working under the old one.
+        'renamedTo': renamed,
         'uptime': uptime_summary(checks),
         'timeline': [{'at': check['at'], 'ok': check['ok'], 'ms': check['ms']} for check in checks],
         'events': events,
-        'latestCost': next((event for event in events if event['event'] == 'report'), None),
+        'latestCost': {**report_data(cost['data']), 'at': cost['at'], 'event': 'report'} if cost else None,
         'runs': runs,
         'runsError': runs_error,
     }
@@ -331,6 +370,27 @@ async def save_health_path(project_id: str, request: Request, session=Session):
     return {'healthPath': path}
 
 
+# What decides where a server is. OpenTofu replaces a server when one of these changes, and its disk holds the database.
+PLACEMENT = {'aws': ('accountId', 'region'), 'gcp': ('projectId', 'region'), 'digitalocean': ('region',), 'hetzner': ('region',), 'hostinger': ('host',)}
+
+
+def placement_change(row, cloud, config):
+    """Why the cloud's account or region cannot change now, or None. A run that failed before it reported may have made
+    no server, so only a cloud the app was seen on counts: a mistyped region can still be corrected."""
+    old = json.loads(row['clouds']).get(cloud)
+    if not old or all(old.get(key) == config.get(key) for key in PLACEMENT[cloud]):
+        return None
+    servers = billed_servers(row)
+    seen = cloud in (row['active'], row['previous']) or ((servers is None or cloud in servers) and any(
+        cloud in (data.get('cloud'), data.get('from')) for data in
+        (report_data(item['data']) for item in db.all("SELECT data FROM reports WHERE project_id = ? AND event IN ('deployed', 'switched', 'rolled_back')", row['id']))))
+    if not seen:
+        return None
+    where = old.get('host') or old.get('region')
+    return (f"This project has a server on {CLOUD_TITLES[cloud]} ({where}) with its database. Changing the account or region would replace it and lose that data. "
+            f'Move the app to another cloud and remove {CLOUD_TITLES[cloud]} first, or keep {where}.')
+
+
 @router.put('/api/projects/{project_id}/clouds/{cloud}')
 async def connect_cloud(project_id: str, cloud: str, request: Request, session=Session):
     user_id = session['user']['id']
@@ -345,6 +405,10 @@ async def connect_cloud(project_id: str, cloud: str, request: Request, session=S
     if not validate_cloud_input(cloud, body):
         raise RepoError(400, 'Check the account details and region')
     row = get_row('projects', project_id, user_id)
+    config = cloud_config(cloud, body, row['repo'])
+    changed = placement_change(row, cloud, config)
+    if changed:
+        raise RepoError(409, changed)
     # The setup file trusts this repo's CI identity, which depends on the code host.
     adapter, cred, info = await project_access(row)
     if cloud in ('aws', 'gcp') and hasattr(adapter, 'subject_prefix'):
@@ -358,9 +422,14 @@ async def connect_cloud(project_id: str, cloud: str, request: Request, session=S
         for other in db.all('SELECT repo, clouds FROM projects WHERE user_id = ? AND id != ?', user_id, project_id):
             if (json.loads(other['clouds']).get('hostinger') or {}).get('host') == body.get('host'):
                 raise RepoError(409, f"{other['repo']} already uses the Hostinger server {body.get('host')}. Use one server per project.")
-    # Read again: another cloud may have been connected while this request waited for the code host.
-    clouds = {**json.loads(get_row('projects', project_id, user_id)['clouds']), cloud: cloud_config(cloud, body, row['repo'])}
-    db.run('UPDATE projects SET clouds = ? WHERE id = ? AND user_id = ?', json.dumps(clouds), project_id, user_id)
+    # Read again: another cloud may have been connected, or the app deployed, while this request waited for the code host.
+    with db.locked():
+        fresh = get_row('projects', project_id, user_id)
+        changed = placement_change(fresh, cloud, config)
+        if changed:
+            raise RepoError(409, changed)
+        clouds = {**json.loads(fresh['clouds']), cloud: config}
+        db.run('UPDATE projects SET clouds = ? WHERE id = ? AND user_id = ?', json.dumps(clouds), project_id, user_id)
     name = 'cloudhop-aws.yml' if cloud == 'aws' else 'cloudhop-gcp.sh' if cloud == 'gcp' else f'cloudhop-{cloud}-setup.txt'
     return {'clouds': clouds, 'bootstrap': bootstrap_for(cloud, row['repo'], body, trust, row['provider']), 'bootstrapName': name}
 
@@ -368,10 +437,23 @@ async def connect_cloud(project_id: str, cloud: str, request: Request, session=S
 @router.post('/api/projects/{project_id}/install')
 async def install(project_id: str, session=Session):
     user_id = session['user']['id']
-    row = get_row('projects', project_id, user_id)
-    clouds = json.loads(row['clouds'])
-    if not clouds:
+    if get_row('projects', project_id, user_id)['clouds'] == '{}':
         raise RepoError(400, 'Connect a cloud first')
+    # Reserve in one statement: installs sent together (a double click, a second tab) would each open a pull request,
+    # because none of them sees the others' yet.
+    started = now_ms()
+    if not db.run('UPDATE projects SET installing_at = ? WHERE id = ? AND user_id = ? AND (installing_at IS NULL OR installing_at < ?)',
+                  started, project_id, user_id, started - INSTALL_RESERVE_MS):
+        raise RepoError(409, 'Cloudhop is already installing in this repo. Wait a minute, then refresh the page.')
+    try:
+        # Read after reserving, so it holds the pull request an install that just finished has opened.
+        return await install_in_repo(get_row('projects', project_id, user_id))
+    finally:
+        db.run('UPDATE projects SET installing_at = NULL WHERE id = ? AND installing_at = ?', project_id, started)
+
+
+async def install_in_repo(row):
+    clouds = json.loads(row['clouds'])
     adapter, cred, info = await project_access(row)
     manifests = await read_manifests(adapter, cred, row['repo'], info)
     service_map = analyze_files(manifests['files'])
@@ -382,15 +464,29 @@ async def install(project_id: str, session=Session):
     cloudhop_url = env['PUBLIC_URL'].rstrip('/')
     generated = install_files(row['repo'], service_map, clouds, cloudhop_url, provider=row['provider'], existing_paths=manifests['paths'])
     notes = list(generated['notes'])
-    if hasattr(adapter, 'protect_environment'):
+
+    async def protect_and_describe():
         try:
             await adapter.protect_environment(cred, row['repo'], info)
+        except Unreachable:
+            raise  # Trying again can still protect it. The note is for repos where Cloudhop may not.
         except RepoError:
             notes.append(f"Cloudhop could not protect the `cloudhop` environment. In repo Settings > Environments > cloudhop, limit deployment branches to {info['defaultBranch']}. "
                          'Without that, anyone who can push a branch can use your cloud access.')
-    pr_url = await adapter.open_change_request(cred, row['repo'], info, generated['files'], manifests['paths'], 'Add Cloudhop deployment files', install_description(row['provider'], notes))
+        return install_description(row['provider'], notes)
+
+    change = (cred, row['repo'], info, generated['files'], manifests['paths'], 'Add Cloudhop deployment files')
+    if row['provider'] == 'github':
+        # The environment is protected while the files are prepared, and always before they are pushed.
+        described = asyncio.create_task(protect_and_describe())
+        try:
+            pr_url = await adapter.open_change_request(*change, described, previous=row['pr_url'])
+        finally:
+            await asyncio.gather(described, return_exceptions=True)  # Never leave it running, or its error unread.
+    else:
+        pr_url = await adapter.open_change_request(*change, install_description(row['provider'], notes), previous=row['pr_url'])
     portability = portability_report(service_map)['worst']
-    db.run('UPDATE projects SET pr_url = ?, portability = ? WHERE id = ? AND user_id = ?', pr_url, portability, project_id, user_id)
+    db.run('UPDATE projects SET pr_url = ?, portability = ? WHERE id = ? AND user_id = ?', pr_url, portability, row['id'], row['user_id'])
     return {'prUrl': pr_url, 'portability': portability, 'reachable': not re.search(r'localhost|127\.0\.0\.1', cloudhop_url)}
 
 
@@ -412,7 +508,18 @@ async def run_action(project_id: str, request: Request, session=Session):
         raise RepoError(400, 'Needs a different, connected source cloud')
     adapter, cred, info = await project_access(row)
     # Guardrail: one action at a time per project, so a deploy can never race a switch or a destroy.
-    if any(run['status'] != 'completed' for run in await adapter.runs(cred, row['repo'])):
+    for run in await adapter.runs(cred, row['repo']):
+        if run['status'] == 'completed':
+            continue
+        if run['status'] in ('waiting', 'queued') and str(run['title']).startswith('cloudhop report ') and hasattr(adapter, 'cancel_run'):
+            # The daily cost refresh waits for a reviewer or a machine like any run. It must not hold up what the user asks for.
+            await adapter.cancel_run(cred, row['repo'], run['id'])
+            continue
+        link = f" {run['url']}" if run.get('url') else ''
+        if run['status'] == 'waiting':
+            raise RepoError(409, f'An earlier action is waiting for approval on GitHub. Approve or reject it there, then try again:{link}')
+        if run['status'] == 'queued':
+            raise RepoError(409, f'An earlier action is still waiting to start on GitHub. Wait for it, or cancel it there:{link}')
         raise RepoError(409, 'Another action is still running for this project. Wait for it to finish.')
     # Read again: a report may have moved the app since this request started. Nothing below waits before the reservation.
     conflict = action_conflict(get_row('projects', row['id'], session['user']['id']), action, cloud, source)
@@ -431,6 +538,8 @@ async def run_action(project_id: str, request: Request, session=Session):
     except Exception:
         db.run("UPDATE runs SET status = 'failed' WHERE id = ?", request_id)
         raise
+    finally:
+        forget_runs(row)
     # Audit trail: who approved what, shown in the project's history. The same write counts the server the run may create.
     requested = {'event': 'requested', 'action': action, 'cloud': cloud, 'source': source, 'by': session['user']['login'], 'requestId': request_id}
     # `row` is from before the awaits above, and a report (a destroy, say) may have changed the list since: read it again
@@ -448,7 +557,7 @@ async def run_action(project_id: str, request: Request, session=Session):
 async def command(project_id: str, request: Request, session=Session):
     body = await read_json(request)
     row = get_row('projects', project_id, session['user']['id'])
-    project = {**public_project(row), 'servers': billed_servers(row)}
+    project = project_view(row)
     text = str(body.get('text') or '').strip()[:2000]
     # Rules first: a clear command ("switch to gcp") becomes a proposal without a model call, so it costs nothing and
     # answers at once. The model is only for questions and for what the rules cannot turn into a proposal.
@@ -488,6 +597,7 @@ COMMAND_WORDS = {
     'deploy', 'ship', 'launch', 'release', 'update', 'redeploy', 'switch', 'move', 'migrate', 'hop', 'roll', 'rollback', 'back', 'undo', 'revert',
     'destroy', 'delete', 'remove', 'tear', 'teardown', 'down', 'refresh', 'report', 'cost', 'costs', 'spend', 'credits', 'bill', 'check', 'verify',
     'test', 'plan', 'connection', 'access', 'aws', 'amazon', 'gcp', 'google', 'digitalocean', 'hetzner', 'hostinger',
+    'digital', 'ocean', 'web', 'services', 'go', 'live', 'push', 'latest',
     'please', 'now', 'to', 'on', 'from', 'the', 'it', 'app', 'my', 'this', 'again', 'a', 'cloud', 'server',
 }
 
@@ -533,11 +643,16 @@ def billed_servers(row):
         return json.loads(row['servers'])
     if row['created_at'] < now_ms() - REPORT_DAYS * DAY:
         return None
-    servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud})
+    servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud in CLOUD_TITLES})  # Not a hosting platform.
     for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(SERVER_EVENTS))}) ORDER BY at, id",
                          row['id'], *SERVER_EVENTS):
         servers = next_servers(servers, {**report_data(report['data']), 'event': report['event']})
     return servers
+
+
+def project_view(row):
+    """The browser's project, with every cloud that still bills for it: active and previous alone can miss one."""
+    return {**public_project(row), 'servers': billed_servers(row)}
 
 
 def llm_accounts(user_id):
@@ -612,13 +727,19 @@ def verify_activity(project_id: str, session=Session):
 # Domains: the user's custom domain, and a read-only check of what pointing it at the site would take.
 # Moving it for real (changing DNS) is coming soon.
 
-DOMAIN = re.compile(r'(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', re.ASCII)
+DOMAIN = re.compile(r'(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})', re.ASCII)
 
 
 @router.put('/api/projects/{project_id}/domain')
 async def save_domain(project_id: str, request: Request, session=Session):
     row = get_row('projects', project_id, session['user']['id'])
     domain = str((await read_json(request)).get('domain') or '').strip().lower().rstrip('.')
+    if domain.startswith('*.'):
+        raise RepoError(400, 'Enter one address, like shop.example.com. Wildcard domains are not supported.')
+    try:
+        domain = domain.encode('idna').decode() if domain else domain  # bücher.example is xn--bcher-kva.example in DNS.
+    except UnicodeError:
+        raise RepoError(400, 'Enter a domain like shop.example.com') from None
     if domain and not DOMAIN.fullmatch(domain):
         raise RepoError(400, 'Enter a domain like shop.example.com')
     set_hosting(row, {'domain': domain or None})
@@ -645,7 +766,7 @@ async def check_domain(project_id: str, session=Session):
         match = re.match(r'^https?://(\d+)-(\d+)-(\d+)-(\d+)\.sslip\.io/?$', project['url'] or '')
         if not match:
             raise RepoError(400, 'Deploy first: the record points at the live server address')
-        records = [{'type': 'A', 'name': '@' if domain.count('.') == 1 else domain.split('.')[0], 'content': '.'.join(match.groups())}]
+        records = [{'type': 'A', 'name': hosting.split_domain(domain)[0], 'content': '.'.join(match.groups())}]
     result = {'domain': domain, 'records': records, 'supported': True, 'cloudflare': None}
     for account in [a for a in platform_accounts(session['user']['id']) if a['kind'] == 'cloudflare']:
         try:
