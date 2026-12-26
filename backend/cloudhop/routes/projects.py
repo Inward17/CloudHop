@@ -19,7 +19,7 @@ from ..intent import proposal_for
 from ..plans import rank_plans
 from ..portability import portability_report
 from ..providers import ADAPTERS, credentials_for, parse_repo_for, provider_of, read_manifests
-from ..store import decrypt_with_env, next_state, public_project, random_token, sha256, summarize_checks, uptime_summary
+from ..store import decrypt_with_env, next_state, public_project, random_token, report_data, sha256, summarize_checks, uptime_summary
 from ..timeutil import js_round, now_ms
 from .moves import move_summary, platform_accounts, platform_token, set_hosting
 from ..web import ACTIONS, CLOUDS, DAY, HOUR, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, RESERVE_MS, SSLIP_URL, STATE_EVENTS, Session, check_repo_allowed, check_still_allowed, env, get_row, install_description, parse_credits, project_access, read_json
@@ -36,7 +36,7 @@ async def receive_report(request: Request):
     if not row:
         return JSONResponse({'error': 'Unauthorized'}, status_code=401)
     body = await read_json(request)
-    if not isinstance(body.get('event'), str) or body.get('cloud') not in CLOUDS:
+    if not isinstance(body.get('event'), str) or str(body.get('cloud')) not in CLOUDS or not isinstance(body.get('from'), (str, type(None))):
         raise RepoError(400, 'Bad report')
     raw = json.dumps(body, separators=(',', ':'))
     if len(raw) > 20_000:
@@ -136,7 +136,7 @@ def home(session=Session):
     events = db.all("SELECT r.at, r.event, r.data, p.id AS project_id, p.repo FROM reports r JOIN projects p ON p.id = r.project_id WHERE p.user_id = ? AND r.event NOT IN ('move_step', 'agent_read') ORDER BY r.at DESC, r.id DESC LIMIT 15", user_id)
     costs = db.all(f"SELECT project_id, at, data FROM reports WHERE id IN (SELECT MAX(id) FROM reports WHERE event = 'report' AND project_id IN ({mine}) GROUP BY project_id)", user_id)
     uptime = db.all(f'SELECT project_id, AVG(ok) * 100 AS uptime, AVG(CASE WHEN ok = 1 THEN ms END) AS ms FROM checks WHERE at > ? AND project_id IN ({mine}) GROUP BY project_id', now_ms() - DAY, user_id)
-    cost_by = {row['project_id']: {**json.loads(row['data']), 'at': row['at']} for row in costs}
+    cost_by = {row['project_id']: {**report_data(row['data']), 'at': row['at']} for row in costs}
     uptime_by = {row['project_id']: row for row in uptime}
     latest_moves = db.all(f'SELECT * FROM moves m WHERE project_id IN ({mine}) AND created_at = (SELECT MAX(created_at) FROM moves WHERE project_id = m.project_id)', user_id)
     move_by = {row['project_id']: move_summary(row) for row in latest_moves}
@@ -144,16 +144,15 @@ def home(session=Session):
     def card(row):
         cost = cost_by.get(row['id']) or {}
         checks = uptime_by.get(row['id']) or {}
-        amount = cost.get('costMonthToDate')
         return {
             **public_project(row),
             'uptimePercent': checks.get('uptime'),
             'averageMs': None if checks.get('ms') is None else js_round(checks['ms']),
-            'costMonthToDate': amount if isinstance(amount, (int, float)) and not isinstance(amount, bool) else None,
+            'costMonthToDate': cost_amount(cost),
             'costCloud': cost.get('cloud'),
             # What the number covers: AWS reports the whole account's spend, not only this app.
             'costScope': cost.get('costScope'),
-            'costCurrency': cost.get('currency'),
+            'costCurrency': cost['currency'] if isinstance(cost.get('currency'), str) else None,
             'costAt': cost.get('at'),
             # The latest platform move, so lists can say what waits on the user without opening each project.
             'move': move_by.get(row['id']),
@@ -162,8 +161,14 @@ def home(session=Session):
     return {
         'projects': cards,
         'spend': spend_total(cards, cost_by),
-        'events': [{**json.loads(row['data']), 'at': row['at'], 'event': row['event'], 'projectId': row['project_id'], 'repo': row['repo']} for row in events],
+        'events': [{**report_data(row['data']), 'at': row['at'], 'event': row['event'], 'projectId': row['project_id'], 'repo': row['repo']} for row in events],
     }
+
+
+def cost_amount(report):
+    """The spend a report gives, or None when it is not a believable number (sums of those would not be either)."""
+    amount = report.get('costMonthToDate')
+    return amount if isinstance(amount, (int, float)) and not isinstance(amount, bool) and abs(amount) <= 1e12 else None
 
 
 def spend_total(cards, cost_by):
@@ -175,7 +180,7 @@ def spend_total(cards, cost_by):
         if card['costMonthToDate'] is None:
             continue
         account = (cost_by.get(card['id']) or {}).get('costAccount')
-        key = ('aws', account) if card['costScope'] == 'aws-account' and account else ('project', card['id'])
+        key = ('aws', account) if card['costScope'] == 'aws-account' and isinstance(account, str) and account else ('project', card['id'])
         if key not in latest or (card['costAt'] or 0) > (latest[key]['costAt'] or 0):
             latest[key] = card
     counted = list(latest.values())
@@ -258,7 +263,7 @@ async def project_status(project_id: str, session=Session):
     row = get_row('projects', project_id, session['user']['id'])
     checks = db.all('SELECT at, ok, status, ms FROM checks WHERE project_id = ? AND at > ? ORDER BY at', project_id, now_ms() - DAY)
     reports = db.all("SELECT at, event, data FROM reports WHERE project_id = ? AND event NOT IN ('move_step', 'agent_read') ORDER BY at DESC, id DESC LIMIT 20", project_id)
-    events = [{**json.loads(report['data']), 'at': report['at'], 'event': report['event']} for report in reports]
+    events = [{**report_data(report['data']), 'at': report['at'], 'event': report['event']} for report in reports]
     runs, runs_error = [], None
     if row['pr_url']:
         try:
@@ -285,14 +290,14 @@ def project_metrics(project_id: str, request: Request, session=Session):
     now = now_ms()
     since = now - span
     checks = db.all('SELECT at, ok, status, ms FROM checks WHERE project_id = ? AND at > ? ORDER BY at', project_id, since)
-    reports = [{'at': row['at'], **json.loads(row['data'])} for row in db.all("SELECT at, data FROM reports WHERE project_id = ? AND event = 'report' ORDER BY at DESC LIMIT 60", project_id)][::-1]
+    reports = [{'at': row['at'], **report_data(row['data'])} for row in db.all("SELECT at, data FROM reports WHERE project_id = ? AND event = 'report' ORDER BY at DESC LIMIT 60", project_id)][::-1]
     return {
         'range': chosen if chosen in RANGES else '24h',
         'since': since,
         'now': now,
         **summarize_checks(checks, since, now, bucket_count),
-        'costs': [{'at': report['at'], 'cloud': report.get('cloud'), 'amount': report['costMonthToDate'], 'currency': report.get('currency'), 'scope': report.get('costScope')} for report in reports
-                  if isinstance(report.get('costMonthToDate'), (int, float)) and not isinstance(report.get('costMonthToDate'), bool)],
+        'costs': [{'at': report['at'], 'cloud': report.get('cloud'), 'amount': cost_amount(report), 'currency': report.get('currency'), 'scope': report.get('costScope')} for report in reports
+                  if cost_amount(report) is not None],
         'resources': next((report['resources'] for report in reversed(reports) if report.get('resources')), None),
     }
 
@@ -376,7 +381,7 @@ async def run_action(project_id: str, request: Request, session=Session):
     body = await read_json(request)
     row = get_row('projects', project_id, session['user']['id'])
     clouds = json.loads(row['clouds'])
-    action, cloud = body.get('action'), body.get('cloud')
+    action, cloud = str(body.get('action')), str(body.get('cloud'))
     if action not in ACTIONS or cloud not in CLOUDS or cloud not in clouds:
         raise RepoError(400, 'That action or cloud is not available')
     if body.get('approved') is not True:
@@ -384,7 +389,7 @@ async def run_action(project_id: str, request: Request, session=Session):
     if action == 'destroy' and body.get('confirmText') != cloud:
         raise RepoError(400, 'Type the cloud name to confirm')
     needs_source = action in ('switch', 'rollback')
-    source = body.get('source') if needs_source else ''
+    source = str(body.get('source')) if needs_source else ''
     if needs_source and (source not in CLOUDS or source == cloud or source not in clouds):
         raise RepoError(400, 'Needs a different, connected source cloud')
     adapter, cred, info = await project_access(row)
@@ -509,7 +514,7 @@ def billed_servers(row):
     servers = sorted({cloud for cloud in (row['active'], row['previous']) if cloud})
     for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(SERVER_EVENTS))}) ORDER BY at, id",
                          row['id'], *SERVER_EVENTS):
-        servers = next_servers(servers, {**json.loads(report['data']), 'event': report['event']})
+        servers = next_servers(servers, {**report_data(report['data']), 'event': report['event']})
     return servers
 
 
@@ -549,7 +554,7 @@ async def user_mcp_tools(user_id):
 
 def recent_activity(project_id):
     rows = db.all("SELECT at, event, data FROM reports WHERE project_id = ? AND event != 'agent_read' ORDER BY at DESC, id DESC LIMIT 40", project_id)
-    return [{**json.loads(row['data']), 'at': datetime.fromtimestamp(row['at'] / 1000, timezone.utc).isoformat()} for row in rows]
+    return [{**report_data(row['data']), 'at': datetime.fromtimestamp(row['at'] / 1000, timezone.utc).isoformat()} for row in rows]
 
 
 @router.post('/api/projects/{project_id}/explain')

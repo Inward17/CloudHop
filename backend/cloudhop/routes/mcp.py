@@ -1,6 +1,5 @@
 """The MCP endpoint: Cloudhop tools for MCP clients, scoped to the signed-in user."""
 
-import json
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
@@ -11,7 +10,7 @@ from ..auth import _origin as auth_origin, user_allowed
 from ..errors import RepoError
 from .. import hosting
 from ..intent import proposal_for
-from ..store import public_project, sha256, uptime_summary
+from ..store import public_project, sha256, strict_json, uptime_summary
 from ..timeutil import now_ms
 from .logs import report_entry
 from .moves import make_move_plan, move_summary
@@ -129,7 +128,7 @@ async def mcp_endpoint(request: Request):
                             headers={'WWW-Authenticate': 'Bearer realm="cloudhop"'})
     db.run('UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?', now_ms(), row['id'])
     try:
-        message = json.loads(await request.body())
+        message = strict_json(await request.body())
     except ValueError:
         return JSONResponse(mcp_server._error(None, -32700, 'Parse error'), status_code=400)
     answer = await mcp_server.handle(message, MCP_TOOLS, user)

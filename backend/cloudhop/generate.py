@@ -350,7 +350,7 @@ def cloud_access(account, projects, reports):
         'kind': 'cloud',
         'grants': CLOUD_GRANTS[account['kind']],
         'repos': [project['repo'] for project in using],
-        'live': {'at': last['at'], 'repo': repo_of[last['projectId']], 'checks': [{'action': str(check.get('action')), 'allowed': check.get('allowed') is True} for check in last['checks']]} if last else None,
+        'live': {'at': last['at'], 'repo': repo_of[last['projectId']], 'checks': [{'action': str(check.get('action')), 'allowed': check.get('allowed') is True} for check in last['checks'] if isinstance(check, dict)]} if last else None,
     }
 
 

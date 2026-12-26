@@ -18,6 +18,7 @@ from .generate import CLOUD_KINDS
 from .github import github_api
 from .platforms import PLATFORMS
 from .providers import ADAPTERS, credentials_for
+from .store import strict_json
 from .timeutil import now_ms, parse_date_ms
 
 log = logging.getLogger('cloudhop')
@@ -58,7 +59,7 @@ def json_ok(body, status=200, cookies=()):
 
 async def read_json(request):
     try:
-        body = await request.json()
+        body = strict_json(await request.body())
     except ValueError:
         body = None
     if not isinstance(body, dict):
@@ -74,6 +75,7 @@ def get_row(table, row_id, user_id):
     return row
 
 
+@net.guard('GitHub')
 async def user_sees_installation(token, installation_id, pages=10):
     """Whether this GitHub user can see the installation, reading every page of their installations."""
     for page in range(1, pages + 1):
@@ -85,6 +87,7 @@ async def user_sees_installation(token, installation_id, pages=10):
     return False
 
 
+@net.guard('GitHub')
 async def user_installation_repos(token, installation_id, pages=10):
     """Repos this GitHub user can reach through the installation, lowercased."""
     repos = []
@@ -172,7 +175,7 @@ def parse_credits(raw):
     out = []
     for credit in raw:
         amount = credit.get('amount') if isinstance(credit, dict) else None
-        valid = isinstance(credit, dict) and credit.get('cloud') in CLOUDS and isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount > 0 \
+        valid = isinstance(credit, dict) and str(credit.get('cloud')) in CLOUDS and isinstance(amount, (int, float)) and not isinstance(amount, bool) and 0 < amount <= 1e9 \
             and parse_date_ms(credit.get('expiresOn')) is not None
         if not valid:
             raise RepoError(400, 'Each credit needs a cloud, a positive amount and an expiry date')
@@ -182,7 +185,8 @@ def parse_credits(raw):
 
 def _token(body):
     token = body.get('token')
-    return token if isinstance(token, str) and len(token) >= 20 else None
+    # ASCII only: tokens go in request headers, which cannot carry anything else.
+    return token if isinstance(token, str) and len(token) >= 20 and token.isascii() else None
 
 
 def _bitbucket_secret(body):

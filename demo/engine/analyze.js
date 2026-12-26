@@ -182,9 +182,10 @@ export function analyzeFiles(files) {
       service.runtime ??= 'container';
       // The first TCP port of the first EXPOSE that has one; UDP ports and comments are skipped.
       for (const [, ports] of text.matchAll(/^[ \t]*EXPOSE[ \t]+([^\r\n]+)/gim)) {
-        const tcp = ports.split('#')[0].split(/\s+/).find((token) => /^\d+(?:\/tcp)?$/i.test(token));
-        if (tcp) {
-          service.port = Number(tcp.split('/')[0]);
+        const port = ports.split('#')[0].split(/\s+/).filter((token) => /^\d{1,5}(?:\/tcp)?$/i.test(token))
+          .map((token) => Number(token.split('/')[0])).find((number) => number >= 1 && number <= 65535);
+        if (port) {
+          service.port = port;
           break;
         }
       }

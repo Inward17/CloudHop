@@ -34,6 +34,7 @@ def _iso_from_ms(value):
     return datetime.fromtimestamp(int(value) / 1000, tz=UTC).isoformat() if value else None
 
 
+@net.guard('The platform')
 class Render:
     API = 'https://api.render.com/v1'
     name = 'Render'
@@ -58,6 +59,7 @@ class Render:
         }
 
 
+@net.guard('The platform')
 class Vercel:
     API = 'https://api.vercel.com'
     name = 'Vercel'
@@ -86,6 +88,7 @@ class Vercel:
         }
 
 
+@net.guard('The platform')
 class Cloudflare:
     API = 'https://api.cloudflare.com/client/v4'
     name = 'Cloudflare'
@@ -117,6 +120,7 @@ def _access(platform, scopes, note, manage, expires=None):
     return {'kind': 'platform', 'platform': platform, 'scopes': scopes, 'expires': expires, 'note': note, 'manageUrl': manage}
 
 
+@net.guard('The platform')
 class Netlify:
     API = 'https://api.netlify.com/api/v1'
     name = 'Netlify'
@@ -132,6 +136,7 @@ class Netlify:
                        'https://app.netlify.com/user/applications#personal-access-tokens')
 
 
+@net.guard('The platform')
 class Koyeb:
     API = 'https://app.koyeb.com/v1'
     name = 'Koyeb'
@@ -147,6 +152,7 @@ class Koyeb:
                        'https://app.koyeb.com/user/settings/api')
 
 
+@net.guard('The platform')
 class Railway:
     API = 'https://backboard.railway.com/graphql/v2'
     name = 'Railway'
@@ -171,6 +177,7 @@ class Railway:
 HEROKU = {'Accept': 'application/vnd.heroku+json; version=3'}
 
 
+@net.guard('The platform')
 class Heroku:
     API = 'https://api.heroku.com'
     name = 'Heroku'
@@ -186,6 +193,7 @@ class Heroku:
                        'https://dashboard.heroku.com/account/applications')
 
 
+@net.guard('The platform')
 class FlyIO:
     API = 'https://api.fly.io/graphql'
     name = 'Fly.io'
@@ -209,6 +217,7 @@ class FlyIO:
                        'https://fly.io/dashboard/personal/tokens')
 
 
+@net.guard('The platform')
 class Northflank:
     API = 'https://api.northflank.com/v1'
     name = 'Northflank'
@@ -228,6 +237,7 @@ class Northflank:
                        'https://app.northflank.com/s/account/settings/api/tokens')
 
 
+@net.guard('The platform')
 class DigitalOceanApps:
     API = 'https://api.digitalocean.com/v2'
     name = 'DigitalOcean App Platform'
@@ -244,6 +254,7 @@ class DigitalOceanApps:
                        'https://cloud.digitalocean.com/account/api/tokens')
 
 
+@net.guard('The platform')
 class Coolify:
     """The saved secret is JSON with the instance address and its token; the address is checked before every call."""
     name = 'Coolify'
@@ -270,6 +281,7 @@ class Coolify:
                        f"{json.loads(token)['url'].rstrip('/')}/security/api-tokens")
 
 
+@net.guard('The platform')
 class Convex:
     """Backend platform: functions and database. Sites keep deploying from their own host; this checks the team token."""
     API = 'https://api.convex.dev/v1'
@@ -294,6 +306,7 @@ class Convex:
                        'https://dashboard.convex.dev/team/settings/access-tokens')
 
 
+@net.guard('The platform')
 class Supabase:
     """Backend platform: Postgres, auth and storage. Checks a personal access token and lists what it reaches."""
     API = 'https://api.supabase.com/v1'
@@ -316,6 +329,7 @@ class Supabase:
 GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 
 
+@net.guard('The platform')
 class Firebase:
     """Backend platform: lists the Firebase projects a service account can read. The saved secret is its JSON key;
     each check signs a one-hour token request with read-only Firebase scope. The key's own token_uri is ignored."""
