@@ -388,7 +388,7 @@ async function handle(method, path, query, body) {
     accounts.splice(accounts.findIndex((item) => item.id === accountMatch[1]), 1);
     return { ok: true };
   }
-  const hostingMatch = path.match(/^\/projects\/([\w-]+)\/(hosting\/find|hosting\/current|hosting\/pause|secrets|moves|moves\/latest|moves\/([\w-]+)\/(approve|continue))$/);
+  const hostingMatch = path.match(/^\/projects\/([\w-]+)\/(hosting\/find|hosting\/current|hosting\/pause|secrets|moves|moves\/latest|moves\/([\w-]+)\/(approve|continue|stop))$/);
   if (hostingMatch) {
     const item = projects.find((p) => p.id === hostingMatch[1]) ?? fail(404, 'Project not found');
     const section = hostingMatch[2];
@@ -433,6 +433,12 @@ async function handle(method, path, query, body) {
     }
     if (section === 'moves/latest') return { move: moves.find((m) => m.projectId === item.id) ?? null };
     const move = moves.find((m) => m.id === hostingMatch[3]) ?? fail(404, 'Move not found');
+    if (hostingMatch[4] === 'stop') {
+      if (!['waiting', 'failed'].includes(move.status)) fail(409, 'Only a move that waits for you or failed can be stopped');
+      move.status = 'stopped';
+      addReport(item.id, Date.now(), 'move_stopped', { to: move.plan.to, by: me.login });
+      return { stopped: true };
+    }
     if (hostingMatch[4] === 'approve') {
       if (body.secretsMode === 'cloudhop' && move.plan.secrets.some((n) => !(secretsBy[item.id] ?? new Set()).has(n))) fail(400, `Enter these secrets first, or choose to add them yourself: ${move.plan.missingSecrets.join(', ')}`);
       move.status = 'running';
@@ -453,7 +459,7 @@ async function handle(method, path, query, body) {
     const only = params.get('project');
     if (only && !projects.some((p) => p.id === only)) fail(404, 'Project not found');
     const LEVEL = { switch_failed: 'error', destroyed: 'warn', paused: 'warn', report_token_rotated: 'warn', deployed: 'ok', switched: 'ok', rolled_back: 'ok', moved: 'ok', verified: 'ok' };
-    const SOURCE = { requested: 'you', move_started: 'you', paused: 'you', report_token_rotated: 'you', hosting_found: 'you', move_step: 'agent', moved: 'agent' };
+    const SOURCE = { requested: 'you', move_started: 'you', move_stopped: 'you', paused: 'you', report_token_rotated: 'you', hosting_found: 'you', move_step: 'agent', moved: 'agent' };
     const repoOf = Object.fromEntries(projects.map((p) => [p.id, p.repo]));
     // Same paging as the backend: filters first, then a cursor of time, kind and row, so equal times are never skipped.
     const entries = reports.map((r, index) => ({ r, index })).filter(({ r }) => repoOf[r.projectId] && (!only || r.projectId === only)).map(({ r: { projectId, at, event, ...data }, index }) => ({

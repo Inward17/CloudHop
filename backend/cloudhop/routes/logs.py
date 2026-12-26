@@ -21,7 +21,7 @@ LOG_LEVEL = {
     'deployed': 'ok', 'switched': 'ok', 'rolled_back': 'ok', 'moved': 'ok', 'verified': 'ok',
 }
 LOG_SOURCE = {
-    'requested': 'you', 'move_started': 'you', 'paused': 'you', 'report_token_rotated': 'you', 'hosting_found': 'you',
+    'requested': 'you', 'move_started': 'you', 'move_stopped': 'you', 'paused': 'you', 'report_token_rotated': 'you', 'hosting_found': 'you',
     'move_step': 'agent', 'moved': 'agent', 'agent_read': 'agent',
 }
 

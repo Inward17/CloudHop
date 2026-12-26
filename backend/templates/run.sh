@@ -10,7 +10,7 @@ REQUEST="${4:-}" # Cloudhop's id for the approved action. Sent back in reports s
 
 # Guardrail: anyone allowed to start this pipeline can pass any value, so only known actions and
 # clouds get through. Everything below can then trust these three values.
-case "$ACTION" in verify|plan|deploy|switch|rollback|destroy|report) ;; *) echo "Refusing unknown action '$ACTION'" >&2; exit 2 ;; esac
+case "$ACTION" in verify|plan|deploy|switch|rollback|destroy|report|recover) ;; *) echo "Refusing unknown action '$ACTION'" >&2; exit 2 ;; esac
 case "$CLOUD" in aws|gcp|digitalocean|hetzner|hostinger) ;; *) echo "Refusing unknown cloud '$CLOUD'" >&2; exit 2 ;; esac
 case "$SOURCE" in ''|aws|gcp|digitalocean|hetzner|hostinger) ;; *) echo "Refusing unknown source cloud '$SOURCE'" >&2; exit 2 ;; esac
 [[ "$REQUEST" =~ ^[A-Za-z0-9]{0,64}$ ]] || { echo "Refusing malformed request id" >&2; exit 2; }
@@ -32,7 +32,8 @@ report() {
   local event="$1" cloud="$2" extra="${3:-{\}}"
   local body
   body="$(jq -n --arg event "$event" --arg cloud "$cloud" --arg run "$RUN_ID" --arg request "$REQUEST" --argjson extra "$extra" '{event: $event, cloud: $cloud, runId: $run, requestId: $request} + $extra')"
-  curl -fsS -m 20 -X POST "$(cfg .cloudhopUrl)/api/report" \
+  # Retried: a lost report leaves Cloudhop showing the wrong cloud. A second copy of the same report changes nothing.
+  curl -fsS -m 20 --retry 4 --retry-delay 3 --retry-all-errors -X POST "$(cfg .cloudhopUrl)/api/report" \
     -H "Authorization: Bearer ${CLOUDHOP_REPORT_TOKEN:-}" -H 'Content-Type: application/json' \
     -d "$body" >/dev/null || echo "::warning::Could not report to Cloudhop"
 }
@@ -327,6 +328,35 @@ wait_ready() {
   return 1
 }
 
+# The app settings from CLOUDHOP_ENV, quoted so Compose passes each value on exactly as typed. Unquoted, it would fill in
+# $NAME and drop everything after " #". Values that are already quoted, which may span lines, are left as they are.
+app_env() {
+  local line name value rest quote=''
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    if [ -n "$quote" ]; then
+      rest="$line"
+    elif [[ "$line" =~ ^([[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.-]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      name="${BASH_REMATCH[1]}" value="${BASH_REMATCH[3]}"
+      value="${value%"${value##*[![:space:]]}"}"
+      case "$value" in
+        [\"\']*) quote="${value:0:1}" rest="${value:1}" ;;
+        *\'*|*\\)
+          value="${value//\\/\\\\}"
+          value="${value//\"/\\\"}"
+          line="$name=\"${value//\$/\\\$}\"" ;;
+        ?*) line="$name='$value'" ;;
+      esac
+    fi
+    printf '%s\n' "$line"
+    [ -n "$quote" ] || continue
+    # Does the quoted value end on this line? Escaped characters do not count.
+    rest="${rest//\\\\/}"
+    rest="${rest//\\"$quote"/}"
+    case "$rest" in *"$quote"*) quote='' ;; esac
+  done <<<"${CLOUDHOP_ENV:-}"
+}
+
 # Images are built on the VM from the commit being deployed, so no registry or registry token is involved.
 # Config and source go through the private bucket, so secrets never appear in remote command history.
 prepare_vm() {
@@ -338,7 +368,7 @@ prepare_vm() {
   tmp="$(mktemp)"
   {
     printf 'DB_PASSWORD=%s\nRELEASE=%s\nSITE_HOST=%s\n' "$(out "$cloud" db_password)" "$SHA" "$(site_host "$cloud")"
-    printf '%s\n' "${CLOUDHOP_ENV:-}"
+    app_env
   } > "$tmp"
   $cp "$tmp" "$bucket/deploy/.env"
   git archive --format=tar.gz -o "$tmp" HEAD
@@ -358,7 +388,7 @@ prepare_ssh() {
   tmp="$(mktemp)"
   {
     printf 'DB_PASSWORD=%s\nRELEASE=%s\nSITE_HOST=%s\n' "$(db_password "$cloud")" "$SHA" "$(site_host "$cloud")"
-    printf '%s\n' "${CLOUDHOP_ENV:-}"
+    app_env
   } > "$tmp"
   send "$cloud" "$tmp" /opt/cloudhop/.env
   git archive --format=tar.gz -o "$tmp" HEAD
@@ -393,16 +423,29 @@ provision() {
   wait_ready "$1"
 }
 
+# Both run on the server. The file's first line holds the Postgres roles (access rules can name them), the rest the dump.
+DUMP_DB='set -o pipefail; cd /opt/cloudhop && { docker compose exec -T db pg_dumpall -U app --roles-only | base64 -w0 && echo && docker compose exec -T db pg_dump -U app -Fc app; } > /tmp/db.dump'
+# Restored into a new database that then takes the old one's place. Restoring over an earlier copy fails when tables
+# changed, and keeps tables that were since deleted. Roles that already exist give errors that do not matter: a role
+# that is really missing stops pg_restore. The app role itself keeps this server's own password.
+LOAD_DB='cd /opt/cloudhop && { IFS= read -r roles
+printf %s "$roles" | base64 -d | grep -vE "^(CREATE|ALTER) ROLE app[ ;]" | docker compose exec -T db psql -q -U app -d postgres >/dev/null 2>&1
+docker compose exec -T db dropdb -U app --if-exists --force app_incoming </dev/null \
+  && docker compose exec -T db createdb -U app -T template0 app_incoming </dev/null \
+  && docker compose exec -T db pg_restore --exit-on-error -U app -d app_incoming \
+  && docker compose exec -T db dropdb -U app --maintenance-db=postgres --if-exists --force app </dev/null \
+  && docker compose exec -T db psql -q -U app -d postgres -c "ALTER DATABASE app_incoming RENAME TO app" </dev/null; } < /tmp/db.dump'
+
 copy_database() {
   local from="$1" to="$2" dump
   if over_ssh "$from" || over_ssh "$to"; then copy_database_any "$from" "$to"; return; fi
   dump="$(mktemp)"
-  remote "$from" "cd /opt/cloudhop && docker compose exec -T db pg_dump -U app -Fc app > /tmp/db.dump && $(copy_cmd "$from") /tmp/db.dump $(bucket_url "$from")/deploy/db.dump; code=\$?; rm -f /tmp/db.dump; exit \$code"
+  remote "$from" "$DUMP_DB && $(copy_cmd "$from") /tmp/db.dump $(bucket_url "$from")/deploy/db.dump; code=\$?; rm -f /tmp/db.dump; exit \$code"
   $(copy_cmd "$from") "$(bucket_url "$from")/deploy/db.dump" "$dump"
   $(copy_cmd "$to") "$dump" "$(bucket_url "$to")/deploy/db.dump"
   rm -f "$dump"
   remote "$to" "cd /opt/cloudhop && docker compose up -d --wait db && $(copy_cmd "$to") $(bucket_url "$to")/deploy/db.dump /tmp/db.dump \
-    && docker compose exec -T db pg_restore --clean --if-exists --no-owner --no-privileges -U app -d app < /tmp/db.dump; code=\$?; rm -f /tmp/db.dump; exit \$code"
+    && $LOAD_DB; code=\$?; rm -f /tmp/db.dump; exit \$code"
   $(remove_cmd "$from") "$(bucket_url "$from")/deploy/db.dump"
   $(remove_cmd "$to") "$(bucket_url "$to")/deploy/db.dump"
 }
@@ -411,13 +454,13 @@ copy_database() {
 copy_database_any() {
   local from="$1" to="$2" dump
   dump="$(mktemp)"
-  remote "$from" "cd /opt/cloudhop && docker compose exec -T db pg_dump -U app -Fc app > /tmp/db.dump"
+  remote "$from" "$DUMP_DB"
   fetch "$from" /tmp/db.dump "$dump"
   remote "$from" 'rm -f /tmp/db.dump'
   remote "$to" "cd /opt/cloudhop && docker compose up -d --wait db"
   send "$to" "$dump" /tmp/db.dump
   rm -f "$dump"
-  remote "$to" "cd /opt/cloudhop && docker compose exec -T db pg_restore --clean --if-exists --no-owner --no-privileges -U app -d app < /tmp/db.dump; code=\$?; rm -f /tmp/db.dump; exit \$code"
+  remote "$to" "$LOAD_DB; code=\$?; rm -f /tmp/db.dump; exit \$code"
 }
 
 do_deploy() {
@@ -431,6 +474,44 @@ do_deploy() {
   log "Live at $url"
 }
 
+# From the moment a switch or rollback stops the app until the other cloud is live, this file names the action. If
+# anything cuts it short, the app is restarted where it was running: on an error or a stop signal right here, and when
+# the CI kills this script (a cancelled or timed-out job), by the pipeline's last step, which runs "recover".
+UNFINISHED=.cloudhop/unfinished
+put_back() {
+  trap - ERR
+  [ -f "$UNFINISHED" ] || return 0
+  trap '' INT TERM
+  local action
+  action="$(cat "$UNFINISHED")"
+  echo "::error::The $action did not finish. Restarting app on $SOURCE."
+  # The old app first: a cancelled job can have only seconds left.
+  if start_app "$SOURCE"; then rm -f "$UNFINISHED"; else echo "::error::Could not restart $SOURCE. Check it now."; fi
+  if [ "$action" = switch ]; then
+    remote "$CLOUD" "cd /opt/cloudhop && docker compose stop" || true
+    report switch_failed "$SOURCE"
+  else
+    stop_app "$CLOUD" || true
+  fi
+}
+leave_source() {
+  echo "$ACTION" > "$UNFINISHED"
+  trap put_back ERR
+  trap 'put_back; exit 1' INT TERM
+  stop_app "$SOURCE"
+}
+arrived() {
+  trap - ERR INT TERM
+  rm -f "$UNFINISHED"
+}
+do_recover() {
+  [ -f "$UNFINISHED" ] || return 0
+  cloud_init "$SOURCE"
+  cloud_init "$CLOUD" || true
+  put_back
+  [ ! -f "$UNFINISHED" ]
+}
+
 # Offline dump and restore: writes stop for the whole copy. Source stays intact until destroyed separately.
 do_switch() {
   [ -n "$SOURCE" ] && [ "$SOURCE" != "$CLOUD" ] || { echo "Switch needs a different source cloud" >&2; exit 1; }
@@ -440,19 +521,12 @@ do_switch() {
 
   local started finished url
   started="$(date +%s)"
-  restore_source() {
-    echo "::error::Switch failed. Restarting app on $SOURCE."
-    remote "$CLOUD" "cd /opt/cloudhop && docker compose stop" || true
-    start_app "$SOURCE" || echo "::error::Could not restart $SOURCE. Check it now."
-    report switch_failed "$SOURCE"
-  }
-  trap restore_source ERR
-  stop_app "$SOURCE"
+  leave_source
   if [ "$HAS_DB" = true ]; then copy_database "$SOURCE" "$CLOUD"; fi
   start_app "$CLOUD"
   url="$(site_url "$CLOUD")"
   check_health "$url"
-  trap - ERR
+  arrived
   finished="$(date +%s)"
   report switched "$CLOUD" "$(jq -n --arg url "$url" --arg from "$SOURCE" --argjson seconds "$((finished - started))" '{url: $url, from: $from, downtimeSeconds: $seconds}')"
   log "Switched to $CLOUD in $((finished - started)) seconds of downtime. New address: $url. $SOURCE app is stopped and still billing until destroyed."
@@ -462,19 +536,12 @@ do_switch() {
 do_rollback() {
   cloud_init "$CLOUD"
   cloud_init "$SOURCE"
-  # Same safety net as a switch: if the old cloud does not come back, the app is restarted where it was running.
-  restore_current() {
-    echo "::error::Rollback failed. Restarting app on $SOURCE."
-    stop_app "$CLOUD" || true
-    start_app "$SOURCE" || echo "::error::Could not restart $SOURCE. Check it now."
-  }
-  trap restore_current ERR
-  stop_app "$SOURCE"
+  leave_source
   start_app "$CLOUD"
   local url
   url="$(site_url "$CLOUD")"
   check_health "$url"
-  trap - ERR
+  arrived
   report rolled_back "$CLOUD" "$(jq -n --arg url "$url" --arg from "$SOURCE" '{url: $url, from: $from}')"
 }
 
@@ -569,5 +636,6 @@ case "$ACTION" in
     if over_ssh "$CLOUD"; then "destroy_$CLOUD"; else tf "$CLOUD" destroy -auto-approve -input=false; fi
     report destroyed "$CLOUD" ;;
   report) do_report ;;
+  recover) do_recover ;;
   *) echo "Unknown action $ACTION" >&2; exit 1 ;;
 esac

@@ -127,7 +127,7 @@ node demo/build.js _site
 ## Your first project
 
 1. Sign in, then open Accounts and choose Add account. Connect a code host and save a cloud account (AWS, GCP, DigitalOcean, Hetzner or a Hostinger server). Use a sandbox account while testing. Access shows what each one lets Cloudhop reach.
-2. Create a project from a repo. Save the report token shown once as repo secret `CLOUDHOP_REPORT_TOKEN`. Put app settings in `CLOUDHOP_ENV`.
+2. Create a project from a repo. Save the report token shown once as repo secret `CLOUDHOP_REPORT_TOKEN`. Put app settings in `CLOUDHOP_ENV`, one `NAME=value` per line. Values are used exactly as typed, including `$` and `#`. Put quotes around a value that spans several lines; quoted values follow the Docker Compose rules.
 3. In the project's Setup tab, connect a saved cloud account and run the downloaded file in that cloud.
 4. Open the install PR, review it, merge it.
 5. Use Overview to check the connection, deploy, then switch. Metrics shows uptime, response time, outages, spend and server load.

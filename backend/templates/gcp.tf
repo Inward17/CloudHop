@@ -104,6 +104,11 @@ resource "google_compute_instance" "vm" {
     mkdir -p /opt/cloudhop
     touch /opt/cloudhop/ready
   EOT
+  # The database is on this server's disk. Google replaces a server when either of these changes, so both apply only
+  # when it is first created.
+  lifecycle {
+    ignore_changes = [boot_disk[0].initialize_params[0].image, metadata_startup_script]
+  }
 }
 
 output "public_ip" { value = google_compute_address.vm.address }
