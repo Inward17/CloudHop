@@ -110,8 +110,11 @@ export function selectManifests(entries) {
   const main = manifests.filter((entry) => !SIDE.test(entry.path));
   const wanted = main.length ? main : manifests;
   let more = [];
-  if (wanted.some((entry) => /(\.txt|pyproject\.toml)$/.test(entry.path))) more = small.filter((entry) => ENTRY_FILES.has(baseName(entry.path))).slice(0, MAX_ENTRY_FILES);
-  else if (!wanted.length) more = small.filter((entry) => entry.path === 'index.html');
+  if (wanted.some((entry) => /(\.txt|pyproject\.toml)$/.test(entry.path))) {
+    // An app in docs or examples must not be started instead of the real one, unless the repo has nothing else.
+    const side = SIDE.test(wanted[0].path);
+    more = small.filter((entry) => ENTRY_FILES.has(baseName(entry.path)) && (side || !SIDE.test(entry.path))).slice(0, MAX_ENTRY_FILES);
+  } else if (!wanted.length) more = small.filter((entry) => entry.path === 'index.html');
   return { selected: [...wanted, ...more].slice(0, MAX_FILES), total: wanted.length };
 }
 

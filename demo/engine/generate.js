@@ -57,7 +57,9 @@ function nodeBuild(service, build) {
   let command = 'npm run build --workspaces --if-present';
   if (workspace.turbo) command = `npx turbo run build --filter=./${path}`;
   else if (manager === 'pnpm') command = `pnpm --filter "./${path}..." run --if-present build`;
-  return [`WORKDIR /app\nCOPY . .\nRUN ${install}\nRUN ${command}\nWORKDIR /app/${path}\n`, `/app/${path}`];
+  // Yarn 2 and later may install without node_modules (Plug'n'Play), where npm, npx and node find no packages.
+  const linker = manager === 'yarn' ? 'ENV YARN_NODE_LINKER=node-modules\n' : '';
+  return [`WORKDIR /app\nCOPY . .\n${linker}RUN ${install}\nRUN ${command}\nWORKDIR /app/${path}\n`, `/app/${path}`];
 }
 
 export function dockerfileFor(service) {

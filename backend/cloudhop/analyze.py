@@ -140,7 +140,9 @@ def select_manifests(entries):
     wanted = [entry for entry in manifests if not SIDE.search(entry['path'])] or manifests
     more = []
     if any(entry['path'].endswith(('.txt', 'pyproject.toml')) for entry in wanted):
-        more = [entry for entry in small if _base_name(entry['path']) in ENTRY_FILES][:MAX_ENTRY_FILES]
+        # An app in docs or examples must not be started instead of the real one, unless the repo has nothing else.
+        side = SIDE.search(wanted[0]['path'])
+        more = [entry for entry in small if _base_name(entry['path']) in ENTRY_FILES and (side or not SIDE.search(entry['path']))][:MAX_ENTRY_FILES]
     elif not wanted:
         more = [entry for entry in small if entry['path'] == 'index.html']
     return {'selected': [*wanted, *more][:MAX_FILES], 'total': len(wanted)}

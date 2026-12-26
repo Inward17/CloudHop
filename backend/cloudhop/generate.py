@@ -95,7 +95,9 @@ def _node_build(service, build):
         build = f'pnpm --filter "./{path}..." run --if-present build'
     else:
         build = 'npm run build --workspaces --if-present'
-    return f'WORKDIR /app\nCOPY . .\nRUN {install}\nRUN {build}\nWORKDIR /app/{path}\n', f'/app/{path}'
+    # Yarn 2 and later may install without node_modules (Plug'n'Play), where npm, npx and node find no packages.
+    linker = 'ENV YARN_NODE_LINKER=node-modules\n' if manager == 'yarn' else ''
+    return f'WORKDIR /app\nCOPY . .\n{linker}RUN {install}\nRUN {build}\nWORKDIR /app/{path}\n', f'/app/{path}'
 
 
 def dockerfile_for(service):
