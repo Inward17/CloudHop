@@ -13,6 +13,14 @@ CLOUD_NAMES = {'aws': 'AWS', 'gcp': 'GCP', 'digitalocean': 'DigitalOcean', 'hetz
 CLOUD_PATTERN = '|'.join(CLOUD_WORDS)
 HELP = 'Try "deploy to aws", "switch to gcp", "roll back", "plan on aws", "check aws connection", "destroy aws" or "refresh costs".'
 
+# A keyword inside a question or a "don't" is not a request ("why did the deploy fail?", "don't destroy aws"). "Can you
+# deploy?" is one. ponytail: word lists, so unusual phrasing can slip through; the approval step still catches it.
+NOT_A_REQUEST = (r"\b(not|cannot|never|dont|cancel|stop|avoid|why|whats?|how|when|where|whether|if|show|tell|explain)\b|n['\u2019]t\b"
+                 r'|^\W*(who|which|is|are|was|were|does|did|has|have|should|do (i|we|you|they)|(can|could|would|will|may)(?! you))\b')
+SWITCH = r'\b(switch|move|migrate|hop)\b'
+ROLLBACK = r'\b(roll ?back|undo|revert)\b'
+DESTROY = r'\b(destroy|delete|tear ?down|remove)\b'
+
 
 def _has(pattern, text):
     return re.search(pattern, text) is not None
@@ -44,9 +52,17 @@ def proposal_for(text, project):
     def only_or(cloud):
         return cloud or (None if on_platform else active) or (connected[0] if len(connected) == 1 else None)
 
+    if _has(NOT_A_REQUEST, text):
+        return {'reply': f'Nothing proposed: that reads as a question or a request not to do something. {HELP}'}
     if on_platform and _has(r'\b(switch|move|migrate|hop|roll ?back|undo|revert)\b', text):
         return on_platform
-    if _has(r'\b(switch|move|migrate|hop)\b', text):
+    if _has(r'\bcosts?\s+(to|of|for)\b', text) and _has(f'{SWITCH}|{ROLLBACK}|{DESTROY}', text):
+        return {'reply': 'Is that about costs, or a change? Say "refresh costs" to see spending, or name just the change, like "switch to gcp".'}
+    # "Undo the switch" is a rollback, unless it names a cloud the app is not on.
+    undo_switch = _has(ROLLBACK, text) and _has(SWITCH, text)
+    if undo_switch and clouds and clouds[-1] != active:
+        return {'reply': f'App is not on {CLOUD_NAMES[clouds[-1]]}, so there is no switch to it to undo. Say "roll back" to go back to the previous cloud.'}
+    if _has(SWITCH, text) and not undo_switch:
         target = re.search(rf'\bto\s+({CLOUD_PATTERN})\b', text)
         cloud = CLOUD_WORDS[target.group(1)] if target else (clouds[-1] if clouds else None)
         if not cloud:
@@ -66,7 +82,7 @@ def proposal_for(text, project):
                 f'Both clouds bill until you destroy {CLOUD_NAMES[active]}.',
             ],
         }
-    if _has(r'\b(roll ?back|undo|revert)\b', text):
+    if _has(ROLLBACK, text):
         if not previous or not active:
             return {'reply': 'There is no previous cloud to roll back to.'}
         return {
@@ -74,7 +90,9 @@ def proposal_for(text, project):
             'summary': f'Go back from {CLOUD_NAMES[active]} to {CLOUD_NAMES[previous]}',
             'warnings': [f'Data written on {CLOUD_NAMES[active]} since the switch will not be copied back.'],
         }
-    if _has(r'\b(destroy|delete|tear ?down|remove)\b', text):
+    if _has(DESTROY, text):
+        if len(set(clouds)) > 1:
+            return {'reply': 'Destroy one cloud at a time. Say which one, like "destroy aws".'}
         cloud = clouds[0] if clouds else None
         if not cloud:
             return {'reply': 'Say which cloud to destroy.'}

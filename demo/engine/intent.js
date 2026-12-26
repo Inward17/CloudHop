@@ -19,6 +19,11 @@ function costChange(running, target, standby = null) {
     currency: 'USD', estimated: true, pricesVerified: false, note: 'List prices for the servers alone, before traffic, taxes and credits.' };
 }
 const HELP = 'Try "deploy to aws", "switch to gcp", "roll back", "plan on aws", "check aws connection", "destroy aws" or "refresh costs".';
+// Same guards as backend/cloudhop/intent.py: a keyword inside a question or a "don't" is not a request.
+const NOT_A_REQUEST = /\b(not|cannot|never|dont|cancel|stop|avoid|why|whats?|how|when|where|whether|if|show|tell|explain)\b|n['\u2019]t\b|^\W*(who|which|is|are|was|were|does|did|has|have|should|do (i|we|you|they)|(can|could|would|will|may)(?! you))\b/;
+const SWITCH = /\b(switch|move|migrate|hop)\b/;
+const ROLLBACK = /\b(roll ?back|undo|revert)\b/;
+const DESTROY = /\b(destroy|delete|tear ?down|remove)\b/;
 
 function mentionedClouds(text) {
   return [...text.matchAll(new RegExp(`\\b(${CLOUD_PATTERN})\\b`, 'g'))].map((match) => CLOUD_WORDS[match[1]]);
@@ -35,7 +40,15 @@ export function proposalFor(text, project) {
   const requireConnected = (cloud) => (connected.includes(cloud) ? null : { reply: `${CLOUD_NAMES[cloud]} is not connected yet.` });
   const onlyOr = (cloud) => cloud ?? active ?? (connected.length === 1 ? connected[0] : null);
 
-  if (/\b(switch|move|migrate|hop)\b/.test(input)) {
+  if (NOT_A_REQUEST.test(input)) return { reply: `Nothing proposed: that reads as a question or a request not to do something. ${HELP}` };
+  if (/\bcosts?\s+(to|of|for)\b/.test(input) && [SWITCH, ROLLBACK, DESTROY].some((words) => words.test(input))) {
+    return { reply: 'Is that about costs, or a change? Say "refresh costs" to see spending, or name just the change, like "switch to gcp".' };
+  }
+  // "Undo the switch" is a rollback, unless it names a cloud the app is not on.
+  const undoSwitch = ROLLBACK.test(input) && SWITCH.test(input);
+  const last = clouds[clouds.length - 1];
+  if (undoSwitch && last && last !== active) return { reply: `App is not on ${CLOUD_NAMES[last]}, so there is no switch to it to undo. Say "roll back" to go back to the previous cloud.` };
+  if (SWITCH.test(input) && !undoSwitch) {
     const target = input.match(new RegExp(`\\bto\\s+(${CLOUD_PATTERN})\\b`))?.[1];
     const cloud = target ? CLOUD_WORDS[target] : clouds[clouds.length - 1];
     if (!cloud) return { reply: 'Which cloud should it move to?' };
@@ -54,7 +67,7 @@ export function proposalFor(text, project) {
       ],
     };
   }
-  if (/\b(roll ?back|undo|revert)\b/.test(input)) {
+  if (ROLLBACK.test(input)) {
     if (!previous || !active) return { reply: 'There is no previous cloud to roll back to.' };
     return {
       action: 'rollback', cloud: previous, source: active, costChange: costs(previous, active),
@@ -62,7 +75,8 @@ export function proposalFor(text, project) {
       warnings: [`Data written on ${CLOUD_NAMES[active]} since the switch will not be copied back.`],
     };
   }
-  if (/\b(destroy|delete|tear ?down|remove)\b/.test(input)) {
+  if (DESTROY.test(input)) {
+    if (new Set(clouds).size > 1) return { reply: 'Destroy one cloud at a time. Say which one, like "destroy aws".' };
     const cloud = clouds[0];
     if (!cloud) return { reply: 'Say which cloud to destroy.' };
     return requireConnected(cloud) ?? {
