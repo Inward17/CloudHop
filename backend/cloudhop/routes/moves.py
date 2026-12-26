@@ -8,7 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, Request
 
 from .. import db
 from ..analyze import analyze_files
-from ..errors import RepoError
+from ..errors import RepoError, Unreachable
 from ..generate import CLOUD_TITLES
 from .. import hosting
 from ..providers import read_manifests
@@ -449,8 +449,8 @@ async def ensure_pipeline(row, adapter, site, plan, state, branch, build_args=No
         site['runMarker'] = await adapter.run_marker(cred['auth'].removeprefix('Bearer '), row['repo'], branch)
     try:
         await code_adapter.trigger(cred, row['repo'], on_branch, {}, workflow=workflow_file)
-    except RepoError:
-        if branch == info['defaultBranch']:
+    except RepoError as error:
+        if branch == info['defaultBranch'] or isinstance(error, Unreachable):  # No answer: it may have started.
             raise
         # GitHub may refuse to dispatch a workflow that is not on the default branch; run its latest run again.
         await code_adapter.rerun_latest(cred, row['repo'], workflow_file, branch)

@@ -95,6 +95,7 @@ const NS = 'http://www.w3.org/2000/svg';
 let user = null;
 let methods = {};
 let pollTimer = null;
+let pollRefresh = null;
 let toastTimer = null;
 let projectsCache = [];
 let currentProject = null;
@@ -365,8 +366,22 @@ function feed(events, showRepo = false) {
 
 /* App frame: dark navigation rail and light workspace. */
 
-function setPage(section, ...nodes) {
+// Asks again every 15 seconds, but only while the tab can be seen: each time can cost a GitHub call, and people leave tabs open.
+function startPoll(refresh) {
+  pollRefresh = () => { if (!document.hidden) refresh(); };
+  pollTimer = setInterval(pollRefresh, 15000);
+}
+
+function stopPoll() {
   clearInterval(pollTimer);
+  pollRefresh = null;
+}
+
+// Back in view: show what is new now, not at the next poll.
+document.addEventListener('visibilitychange', () => pollRefresh?.());
+
+function setPage(section, ...nodes) {
+  stopPoll();
   document.body.classList.remove('nav-open');
   // The page eases in when the user arrives on it (or it replaces its loading placeholder), not when it redraws in
   // place after an action or a refresh.
@@ -531,7 +546,7 @@ function takeReturn() {
 }
 
 function renderGate(denied = false) {
-  clearInterval(pollTimer);
+  stopPoll();
   const parts = [];
   if (denied) parts.push(notice('That GitHub account is not allowed on this Cloudhop yet. Ask the owner to add it to ALLOWED_GITHUB_USERS.'));
   if (methods.github) parts.push(el('button', { type: 'button', className: 'github', onclick: () => { location.href = '/api/auth/github'; } }, icon('github', 18), 'Continue with GitHub'));
@@ -1549,7 +1564,7 @@ async function renderOverview(data) {
     }
   };
   setPage('projects', head, ...rest, live, askCard(project, () => setTimeout(refresh, 4000)));
-  pollTimer = setInterval(refresh, 15000);
+  startPoll(refresh);
 }
 
 /* Project: metrics */

@@ -4,6 +4,7 @@ GitHub uses GitHub Actions; the others use their own CI with the shared .cloudho
 """
 import asyncio
 import base64
+import inspect
 import json
 import re
 from urllib.parse import quote, unquote
@@ -125,6 +126,39 @@ def _branch_name():
     return f'cloudhop/install-{_base36(now_ms())}'
 
 
+async def _open_request(cred, url, state, branches):
+    """An earlier install's change request, when it is still open, else None. `state` is its (field, value) when open;
+    `branches` reads its source branch and whether it goes to the default branch."""
+    try:
+        request = await http(url, cred['auth'])
+    except RepoError as error:
+        if error.status != 404:
+            raise
+        return None
+    source, to_default = branches(request)
+    return request if request.get(state[0]) == state[1] and source.startswith('cloudhop/install-') and to_default else None
+
+
+async def _against_branch(adapter, cred, repo, info, ref, files):
+    """What an earlier install's branch still needs: the paths it already has, and the files to write to it. Asked one
+    by one: file lists stop early in a large repo."""
+    async def read(path):
+        try:
+            return await adapter.read_file(cred, repo, {**info, 'defaultBranch': ref}, path)
+        except RepoError as error:
+            if error.status != 404:
+                raise
+            return None
+    texts = dict(zip([file['path'] for file in files], await asyncio.gather(*(read(file['path']) for file in files)), strict=True))
+    there = {path for path, text in texts.items() if text is not None}
+    return there, [file for file in _keep_dockerfiles(files, there) if texts[file['path']] != file['content']]
+
+
+def _keep_dockerfiles(files, there):
+    """A Dockerfile already in the pull request may have been corrected by hand, so it stays as it is."""
+    return [file for file in files if not (file['path'].rsplit('/', 1)[-1] == 'Dockerfile' and file['path'] in there)]
+
+
 def _variables(inputs):
     pairs = [('CLOUDHOP_ACTION', inputs['action']), ('CLOUDHOP_CLOUD', inputs['cloud']), ('CLOUDHOP_SOURCE', inputs['source'])]
     # Only approved actions carry a request id; scheduled cost runs do not, so pipelines installed earlier still accept them.
@@ -158,7 +192,7 @@ async def log_tail(url, headers, keep=LOG_TAIL, timeout=60):
         return 504, ''
 
 
-@net.guard('The code host')
+@net.guard('GitHub')
 class GitHub:
     API = 'https://api.github.com'
 
@@ -193,7 +227,9 @@ class GitHub:
 
     async def open_change_request(self, cred, repo, info, files, existing, title, description, previous=None):
         """Opens a pull request with the files. `previous` is the address of an earlier one: while that is still open, it
-        gets a new commit instead, so installing again does not leave several pull requests to choose from."""
+        gets a new commit instead, so installing again does not leave several pull requests to choose from.
+        `description` is the text, or an awaitable that gives it. Nothing is pushed before that is done, so the caller can
+        finish protecting the repo while the files are prepared."""
         async def api(path, **options):
             return await http(f'{self.API}/repos/{repo}{path}', cred['auth'], **options)
 
@@ -211,21 +247,22 @@ class GitHub:
             if pr.get('state') == 'open' and str(head.get('ref')).startswith('cloudhop/install-') and pr['base']['ref'] == info['defaultBranch']:
                 tip = await api(f"/git/commits/{head['sha']}")
                 there = {entry['path'] for entry in (await api(f"/git/trees/{tip['tree']['sha']}?recursive=1"))['tree']}
-                # A Dockerfile already in the pull request may have been corrected by hand, so it stays as it is.
-                files = [file for file in files if not (file['path'].rsplit('/', 1)[-1] == 'Dockerfile' and file['path'] in there)]
+                files = _keep_dockerfiles(files, there)
                 tree = await api('/git/trees', method='POST', body={'base_tree': tip['tree']['sha'], 'tree': entries(files)})
+                text = await description if inspect.isawaitable(description) else description
                 if tree['sha'] != tip['tree']['sha']:
                     commit = await api('/git/commits', method='POST', body={'message': title, 'tree': tree['sha'], 'parents': [head['sha']]})
                     await api(f"/git/refs/heads/{enc_path(head['ref'])}", method='PATCH', body={'sha': commit['sha']})
-                await api(f'/pulls/{number.group(1)}', method='PATCH', body={'body': description})
+                await api(f'/pulls/{number.group(1)}', method='PATCH', body={'body': text})
                 return pr['html_url']
         head = await api(f"/git/ref/heads/{enc(info['defaultBranch'])}")
         base = await api(f"/git/commits/{head['object']['sha']}")
         tree = await api('/git/trees', method='POST', body={'base_tree': base['tree']['sha'], 'tree': entries(files)})
         commit = await api('/git/commits', method='POST', body={'message': title, 'tree': tree['sha'], 'parents': [head['object']['sha']]})
+        text = await description if inspect.isawaitable(description) else description
         branch = f"cloudhop/install-{commit['sha'][:8]}"
         await api('/git/refs', method='POST', body={'ref': f'refs/heads/{branch}', 'sha': commit['sha']})
-        pr = await api('/pulls', method='POST', body={'title': title, 'head': branch, 'base': info['defaultBranch'], 'body': description})
+        pr = await api('/pulls', method='POST', body={'title': title, 'head': branch, 'base': info['defaultBranch'], 'body': text})
         return pr['html_url']
 
     async def protect_environment(self, cred, repo, info):
@@ -316,7 +353,7 @@ class GitHub:
         }
 
 
-@net.guard('The code host')
+@net.guard('GitLab')
 class GitLab:
     """gitlab.com, with a personal or group access token that has the `api` scope."""
     API = 'https://gitlab.com/api/v4'
@@ -344,12 +381,21 @@ class GitLab:
     async def read_file(self, cred, repo, info, path):
         return await http(f"{self.project(repo)}/repository/files/{enc(path)}/raw?ref={enc(info['defaultBranch'])}", cred['auth'], raw=True)
 
-    async def open_change_request(self, cred, repo, info, files, existing, title, description):
-        branch = _branch_name()
-        await http(f'{self.project(repo)}/repository/commits', cred['auth'], method='POST', body={
-            'branch': branch, 'start_branch': info['defaultBranch'], 'commit_message': title,
-            'actions': [{'action': 'update' if file['path'] in existing else 'create', 'file_path': file['path'], 'content': file['content'], 'execute_filemode': bool(file.get('executable'))} for file in files],
-        })
+    async def open_change_request(self, cred, repo, info, files, existing, title, description, previous=None):
+        number = re.search(r'/merge_requests/(\d+)$', previous or '')
+        earlier = number and await _open_request(cred, f'{self.project(repo)}/merge_requests/{number.group(1)}', ('state', 'opened'),
+                                                 lambda old: (old['source_branch'], old['target_branch'] == info['defaultBranch']))
+        branch = earlier['source_branch'] if earlier else _branch_name()
+        if earlier:
+            existing, files = await _against_branch(self, cred, repo, info, branch, files)
+        if files:
+            await http(f'{self.project(repo)}/repository/commits', cred['auth'], method='POST', body={
+                'branch': branch, **({} if earlier else {'start_branch': info['defaultBranch']}), 'commit_message': title,
+                'actions': [{'action': 'update' if file['path'] in existing else 'create', 'file_path': file['path'], 'content': file['content'], 'execute_filemode': bool(file.get('executable'))} for file in files],
+            })
+        if earlier:
+            await http(f'{self.project(repo)}/merge_requests/{number.group(1)}', cred['auth'], method='PUT', body={'description': description})
+            return earlier['web_url']
         request = await http(f'{self.project(repo)}/merge_requests', cred['auth'], method='POST', body={'source_branch': branch, 'target_branch': info['defaultBranch'], 'title': title, 'description': description, 'remove_source_branch': True})
         return request['web_url']
 
@@ -386,7 +432,7 @@ class GitLab:
         }
 
 
-@net.guard('The code host')
+@net.guard('Bitbucket')
 class Bitbucket:
     """Bitbucket Cloud, with an Atlassian API token plus the account email (app passwords stop working June 2026)."""
     API = 'https://api.bitbucket.org/2.0'
@@ -413,11 +459,25 @@ class Bitbucket:
     async def read_file(self, cred, repo, info, path):
         return await http(f"{self.API}/repositories/{repo}/src/{enc(info['defaultBranch'])}/{enc_path(path)}", cred['auth'], raw=True)
 
-    async def open_change_request(self, cred, repo, info, files, existing, title, description):
-        head = await http(f"{self.API}/repositories/{repo}/refs/branches/{enc(info['defaultBranch'])}", cred['auth'])
-        branch = _branch_name()
-        form = [('message', title), ('branch', branch), ('parents', head['target']['hash']), *((file['path'], file['content']) for file in files)]
-        await http(f'{self.API}/repositories/{repo}/src', cred['auth'], method='POST', form=form)
+    async def open_change_request(self, cred, repo, info, files, existing, title, description, previous=None):
+        number = re.search(r'/pull-requests/(\d+)$', previous or '')
+        earlier = number and await _open_request(cred, f'{self.API}/repositories/{repo}/pullrequests/{number.group(1)}', ('state', 'OPEN'),
+                                                 lambda old: (old['source']['branch']['name'], old['destination']['branch']['name'] == info['defaultBranch']))
+        if earlier:
+            branch = earlier['source']['branch']['name']
+            # The pull request gives a short hash, and a new commit needs its parent's full one.
+            parent = (await http(f"{self.API}/repositories/{repo}/commit/{enc(earlier['source']['commit']['hash'])}", cred['auth']))['hash']
+            # Read at the commit: Bitbucket cannot look files up by a branch name with a slash in it.
+            _there, files = await _against_branch(self, cred, repo, info, parent, files)
+        else:
+            head = await http(f"{self.API}/repositories/{repo}/refs/branches/{enc(info['defaultBranch'])}", cred['auth'])
+            branch, parent = _branch_name(), head['target']['hash']
+        if files:
+            form = [('message', title), ('branch', branch), ('parents', parent), *((file['path'], file['content']) for file in files)]
+            await http(f'{self.API}/repositories/{repo}/src', cred['auth'], method='POST', form=form)
+        if earlier:
+            await http(f'{self.API}/repositories/{repo}/pullrequests/{number.group(1)}', cred['auth'], method='PUT', body={'title': earlier['title'], 'description': description})
+            return earlier['links']['html']['href']
         request = await http(f'{self.API}/repositories/{repo}/pullrequests', cred['auth'], method='POST', body={
             'title': title, 'description': description, 'source': {'branch': {'name': branch}}, 'destination': {'branch': {'name': info['defaultBranch']}}, 'close_source_branch': True,
         })
@@ -461,7 +521,7 @@ def _azure_parts(repo):
     return organization, project, name, f'https://dev.azure.com/{enc(organization)}/{enc(project)}/_apis'
 
 
-@net.guard('The code host')
+@net.guard('Azure DevOps')
 class Azure:
     """Azure DevOps Services, with a personal access token that has Code (read and write) and Build (read and execute)."""
 
@@ -492,15 +552,25 @@ class Azure:
         api = _azure_parts(repo)[3]
         return await http(f"{api}/git/repositories/{info['repositoryId']}/items?path={enc('/' + path)}&versionDescriptor.version={enc(info['defaultBranch'])}&$format=octetStream&api-version=7.1", cred['auth'], raw=True)
 
-    async def open_change_request(self, cred, repo, info, files, existing, title, description):
+    async def open_change_request(self, cred, repo, info, files, existing, title, description, previous=None):
         organization, project, name, api = _azure_parts(repo)
-        refs = await http(f"{api}/git/repositories/{info['repositoryId']}/refs?filter={enc('heads/' + info['defaultBranch'])}&api-version=7.1", cred['auth'])
-        branch = _branch_name()
-        await http(f"{api}/git/repositories/{info['repositoryId']}/pushes?api-version=7.1", cred['auth'], method='POST', body={
-            'refUpdates': [{'name': f'refs/heads/{branch}', 'oldObjectId': refs['value'][0]['objectId']}],
-            'commits': [{'comment': title, 'changes': [{'changeType': 'edit' if file['path'] in existing else 'add', 'item': {'path': f"/{file['path']}"}, 'newContent': {'content': file['content'], 'contentType': 'rawtext'}} for file in files]}],
-        })
-        request = await http(f"{api}/git/repositories/{info['repositoryId']}/pullrequests?api-version=7.1", cred['auth'], method='POST', body={
+        requests = f"{api}/git/repositories/{info['repositoryId']}/pullrequests"
+        number = re.search(r'/pullrequest/(\d+)$', previous or '')
+        earlier = number and await _open_request(cred, f'{requests}/{number.group(1)}?api-version=7.1', ('status', 'active'),
+                                                 lambda old: (old['sourceRefName'].removeprefix('refs/heads/'), old['targetRefName'] == f"refs/heads/{info['defaultBranch']}"))
+        branch = earlier['sourceRefName'].removeprefix('refs/heads/') if earlier else _branch_name()
+        if earlier:
+            existing, files = await _against_branch(self, cred, repo, info, branch, files)
+        refs = await http(f"{api}/git/repositories/{info['repositoryId']}/refs?filter={enc('heads/' + (branch if earlier else info['defaultBranch']))}&api-version=7.1", cred['auth'])
+        if files:
+            await http(f"{api}/git/repositories/{info['repositoryId']}/pushes?api-version=7.1", cred['auth'], method='POST', body={
+                'refUpdates': [{'name': f'refs/heads/{branch}', 'oldObjectId': refs['value'][0]['objectId']}],
+                'commits': [{'comment': title, 'changes': [{'changeType': 'edit' if file['path'] in existing else 'add', 'item': {'path': f"/{file['path']}"}, 'newContent': {'content': file['content'], 'contentType': 'rawtext'}} for file in files]}],
+            })
+        if earlier:
+            await http(f'{requests}/{number.group(1)}?api-version=7.1', cred['auth'], method='PATCH', body={'description': description})
+            return previous
+        request = await http(f'{requests}?api-version=7.1', cred['auth'], method='POST', body={
             'sourceRefName': f'refs/heads/{branch}', 'targetRefName': f"refs/heads/{info['defaultBranch']}", 'title': title, 'description': description,
         })
         return f"https://dev.azure.com/{enc(organization)}/{enc(project)}/_git/{enc(name)}/pullrequest/{request['pullRequestId']}"

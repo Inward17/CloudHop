@@ -35,6 +35,8 @@ OUTAGE_CHECKS = 3  # Failed checks in a row (15 minutes) before an outage goes i
 STATE_EVENTS = {'deployed': 'deploy', 'switched': 'switch', 'switch_failed': 'switch', 'rolled_back': 'rollback', 'destroyed': 'destroy'}
 # A new run takes a moment to appear in the code host's run list. Within this window the reservation alone blocks a second start.
 RESERVE_MS = 120_000
+# An install takes seconds. This only matters when the server stopped in the middle of one: how long until the next may start.
+INSTALL_RESERVE_MS = 5 * 60_000
 SSLIP_URL = re.compile(r'https?://(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\.sslip\.io/?', re.ASCII)
 CLOUDS = set(CLOUD_KINDS)
 RANGES = {'24h': (DAY, 48), '7d': (7 * DAY, 56)}
@@ -158,13 +160,45 @@ async def check_still_allowed(account, repo, user_id, cred):
     _repo_access[key] = now
 
 
-async def project_access(row):
-    """Everything needed to talk to a project's code host: the adapter, credentials and repo details."""
+RUNS_SECONDS = 14  # Just under the project page's 15 second poll, so one open page always gets a new list.
+REPO_INFO_SECONDS = 300  # Only a rename changes it.
+_answers = {}  # (what, account id, repo) -> (when it expires, answer)
+
+
+async def remembered(what, seconds, row, ask):
+    """What the code host last said about a project's repo, for pages that poll: every open tab shares one answer instead
+    of using up the account's hourly limit. Call it after code_access, and never to decide whether an action may start."""
+    key = (what, row['account_id'], row['repo'])
+    kept = _answers.get(key)
+    if kept and time.monotonic() < kept[0]:
+        return kept[1]
+    answer = await ask()
+    now = time.monotonic()
+    if len(_answers) > 10_000:  # Drop expired entries so the cache cannot grow without end.
+        for stale in [item for item, (expires, _answer) in _answers.items() if expires <= now]:
+            del _answers[stale]
+    _answers[key] = (now + seconds, answer)
+    return answer
+
+
+def forget_runs(row):
+    """A run was just started, so the next page view must ask for the list again."""
+    _answers.pop(('runs', row['account_id'], row['repo']), None)
+
+
+async def code_access(row):
+    """The adapter and credentials for a project's code host, once this person may still use the repo."""
     account = get_row('accounts', row['account_id'], row['user_id'])
     check_repo_allowed(account, row['repo'])
     adapter = ADAPTERS[row['provider']]
     cred = await credentials_for(env, account)
     await check_still_allowed(account, row['repo'], row['user_id'], cred)
+    return adapter, cred
+
+
+async def project_access(row):
+    """Everything needed to talk to a project's code host: the adapter, credentials and repo details."""
+    adapter, cred = await code_access(row)
     return adapter, cred, await adapter.repo_info(cred, row['repo'])
 
 

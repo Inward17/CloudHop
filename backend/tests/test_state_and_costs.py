@@ -171,6 +171,7 @@ def test_a_renamed_repo_is_named_with_its_new_name(shop):
     assert shop.status()['renamedTo'] is None
     renamed = {**github_routes(), 'GET api.github.com/repos/acme/shop': {'default_branch': 'main', 'full_name': 'acme/store'}}
     shop.hosts.routes = renamed
+    web._answers.clear()  # The name is kept for a few minutes.
     assert shop.status()['renamedTo'] == 'acme/store'
 
 
