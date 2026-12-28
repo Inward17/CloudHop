@@ -31,4 +31,21 @@ assert.equal(asked, 2, 'back in view, it asks at once');
 stopPoll();
 changed();
 assert.equal(asked, 2, 'a page the user left must not ask');
+
+// The server may answer with the last known runs and say newer ones are on their way: the page asks again 2 seconds later, once.
+const again = app.match(/ {2}const again = .*\r?\n/);
+assert.ok(again && /\n {2}again\(data\);/.test(app) && /\n {6}again\(fresh\);/.test(app), 'the first page and every refresh must ask again');
+const waits = [];
+const live = { isConnected: true };
+const ask = vm.runInNewContext(`${again[0]}\nagain`, { document: page, live, refresh() { asked += 1; }, setTimeout(run, ms) { waits.push([run, ms]); } });
+ask({ renewing: false });
+ask({});
+assert.equal(waits.length, 0, 'nothing newer is coming');
+ask({ renewing: true });
+assert.equal(waits[0][1], 2000);
+waits[0][0]();
+assert.equal(asked, 3);
+live.isConnected = false;
+waits[0][0]();
+assert.equal(asked, 3, 'a page the user left must not ask');
 console.log('poll tests passed');

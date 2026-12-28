@@ -26,6 +26,23 @@ LOG_SOURCE = {
 }
 
 
+# Each failed check with the check before it and the one after it. That is enough for uptime_log to see every change,
+# without reading the week of good checks in between. CROSS JOIN makes SQLite start from these few: sorted by time, it
+# would otherwise walk every project's checks.
+_BESIDE = '(SELECT n.rowid FROM checks n WHERE n.project_id = d.project_id AND (n.at, n.rowid) {} (d.at, d.rowid) ORDER BY n.at {way}, n.rowid {way} LIMIT 1)'
+AROUND_OUTAGES = f"""WITH d AS MATERIALIZED (SELECT rowid, project_id, at FROM checks WHERE project_id = ? AND ok = 0),
+  near (id) AS (SELECT rowid FROM d UNION SELECT {_BESIDE.format('<', way='DESC')} FROM d UNION SELECT {_BESIDE.format('>', way='ASC')} FROM d)
+  SELECT c.rowid AS id, c.at, c.ok, c.status, c.ms FROM near CROSS JOIN checks c ON c.rowid = near.id ORDER BY c.at, c.rowid"""
+MANY_FAILED = 200  # With more failed checks than this, looking up each one's neighbours is slower than reading them all.
+
+
+def outage_checks(project_id):
+    """The checks uptime_log needs to find every outage of a project."""
+    if db.one('SELECT COUNT(*) AS n FROM checks WHERE project_id = ? AND ok = 0', project_id)['n'] > MANY_FAILED:
+        return db.all('SELECT rowid AS id, at, ok, status, ms FROM checks WHERE project_id = ? ORDER BY at, rowid', project_id)
+    return db.all(AROUND_OUTAGES, project_id)
+
+
 def uptime_log(checks, repo, project_id):
     """Turns raw uptime checks into "went down" and "back up" lines, one per change."""
     lines, previous = [], None
@@ -87,12 +104,13 @@ def logs(request: Request, session=Session):
     entries = []
     if not source or source == 'uptime':
         for project in db.all(f'SELECT id, repo FROM projects p WHERE {scope}', *args):
-            checks = db.all('SELECT rowid AS id, at, ok, status, ms FROM checks WHERE project_id = ? ORDER BY at, rowid', project['id'])
+            checks = outage_checks(project['id'])
             entries += [line for line in uptime_log(checks, project['repo'], project['id']) if wanted(line) and (not cursor or line['key'] < cursor)]
 
     # Reports are read newest first in batches, filtered as they come, until there are enough for this page.
     # Any matching report past the first limit + 1 cannot be on this page, so reading can stop there.
     matched, scanned, more_unread = 0, 0, False
+    batch = LOG_BATCH if level or source else limit + 1  # Without a filter every row counts, so read only this page.
     position = cursor
     while matched <= limit:
         if position and position[1] == 'r':
@@ -103,14 +121,14 @@ def logs(request: Request, session=Session):
             after, after_args = '1', []
         rows = db.all(f'SELECT r.id, r.at, r.event, r.data, p.id AS project_id, p.repo FROM reports r JOIN projects p ON p.id = r.project_id '
                       f"WHERE {scope} AND r.event NOT IN ('outage', 'recovered') AND {after} "  # The uptime lines above already tell this.
-                      f'ORDER BY r.at DESC, r.id DESC LIMIT ?', *args, *after_args, LOG_BATCH)
+                      f'ORDER BY r.at DESC, r.id DESC LIMIT ?', *args, *after_args, batch)
         for row in rows:
             entry = report_entry(row)
             if wanted(entry):
                 entries.append(entry)
                 matched += 1
         scanned += len(rows)
-        if len(rows) < LOG_BATCH:
+        if len(rows) < batch:
             break
         position = (rows[-1]['at'], 'r', rows[-1]['id'])
         if scanned >= LOG_SCAN_LIMIT:
