@@ -94,7 +94,10 @@ def _node_build(service, build):
     elif manager == 'pnpm':
         build = f'pnpm --filter "./{path}..." run --if-present build'
     else:
-        build = 'npm run build --workspaces --if-present'
+        # npm builds in the order package.json lists, which can put an app before a package it needs. The root's own
+        # build script knows the order, but may leave this app out.
+        steps = [f'npm --prefix {folder} run build --if-present' for folder in workspace['order']]
+        build = f'npm run build && {steps[-1]}' if workspace['rootBuild'] else ' && '.join(steps)
     # Yarn 2 and later may install without node_modules (Plug'n'Play), where npm, npx and node find no packages.
     linker = 'ENV YARN_NODE_LINKER=node-modules\n' if manager == 'yarn' else ''
     return f'WORKDIR /app\nCOPY . .\n{linker}RUN {install}\nRUN {build}\nWORKDIR /app/{path}\n', f'/app/{path}'

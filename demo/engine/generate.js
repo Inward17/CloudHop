@@ -54,7 +54,10 @@ function nodeBuild(service, build) {
   if (!workspace) return [`WORKDIR /app\nCOPY . .\nRUN npm ci || npm install\nRUN ${build}\n`, '/app'];
   const { manager } = workspace;
   const install = manager === 'npm' ? 'npm ci || npm install' : `corepack enable && ${manager} install`;
-  let command = 'npm run build --workspaces --if-present';
+  // npm builds in the order package.json lists, which can put an app before a package it needs. The root's own build
+  // script knows the order, but may leave this app out.
+  const steps = workspace.order.map((folder) => `npm --prefix ${folder} run build --if-present`);
+  let command = workspace.rootBuild ? `npm run build && ${steps.at(-1)}` : steps.join(' && ');
   if (workspace.turbo) command = `npx turbo run build --filter=./${path}`;
   else if (manager === 'pnpm') command = `pnpm --filter "./${path}..." run --if-present build`;
   // Yarn 2 and later may install without node_modules (Plug'n'Play), where npm, npx and node find no packages.

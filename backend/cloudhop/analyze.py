@@ -118,6 +118,7 @@ MAX_BYTES = 200_000
 SCHEMES = {'postgres://': 'postgres', 'postgresql://': 'postgres', 'mysql://': 'mysql', 'mongodb://': 'mongodb', 'redis://': 'redis', 'rediss://': 'redis', 'mongodb+srv://': 'mongodb'}
 
 
+PLAIN_PATH = re.compile(r'[A-Za-z0-9_./-]+')  # Safe to write in a Dockerfile command.
 PRISMA = {'postgresql': 'postgres', 'postgres': 'postgres', 'mysql': 'mysql', 'mongodb': 'mongodb', 'sqlite': 'sqlite'}
 # Frameworks whose build output starts the same way in every project, for a package.json without a start script.
 NODE_START = {'Next.js': ['npx', 'next', 'start'], 'Nuxt': ['node', '.output/server/index.mjs']}
@@ -161,9 +162,32 @@ def _line_of(text, needle):
     return None
 
 
-def _dockerfile_port(text):
+def _final_stage(text):
+    """The part of a Dockerfile that ends up running: its last stage, then the earlier stages that one is built from.
+    Also the image it all starts from, and the lines before the first FROM."""
+    shared, named, last, image = '', {}, None, ''
+    for part in re.split(r'^(?=[ \t]*FROM[ \t])', text, flags=re.IGNORECASE | re.MULTILINE):
+        start = re.match(r'[ \t]*FROM[ \t]+(?:--[^ \t\r\n]+[ \t]+)*([^ \t\r\n]+)(?:[ \t]+AS[ \t]+([^ \t\r\n]+))?', part, re.IGNORECASE)
+        if not start:
+            shared += part
+            continue
+        parent = named.get(start[1].lower())
+        image = parent[1] if parent else start[1]
+        last = (part, image, parent)
+        if start[2]:
+            named[start[2].lower()] = last
+    parts = []
+    while last:
+        parts.append(last[0])
+        last = last[2]
+    return '\n'.join(parts), image, shared
+
+
+def dockerfile_port(text):
     """The first TCP port of the first EXPOSE that names one, also through a variable set in the same file. A web
-    server image that names none listens on its usual port."""
+    server image that names none listens on its usual port. Stages that only build or test the app do not count."""
+    stage, image, shared = _final_stage(text)
+    text = f'{stage}\n{shared}'
     exposed = re.findall(r'^[ \t]*EXPOSE[ \t]+([^\r\n]+)', text, re.IGNORECASE | re.MULTILINE)
     for token in [token for ports in exposed for token in ports.split('#', 1)[0].split()][:50]:
         variable = re.fullmatch(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([0-9]{1,5}))?\}|([A-Za-z_][A-Za-z0-9_]*))(?:/tcp)?', token)
@@ -174,8 +198,7 @@ def _dockerfile_port(text):
         match = re.fullmatch(r'([0-9]{1,5})(?:/tcp)?', token, re.IGNORECASE)
         if match and 1 <= int(match[1]) <= 65535:
             return int(match[1])
-    images = re.findall(r'^[ \t]*FROM[ \t]+(?:--[^ \t\r\n]+[ \t]+)*([^ \t\r\n]+)', text, re.IGNORECASE | re.MULTILINE)
-    image = re.split(r'[:@]', images[-1].split('/')[-1])[0].lower() if images else ''
+    image = re.split(r'[:@]', image.split('/')[-1])[0].lower()
     return {'nginx-unprivileged': 8080, 'nginx': 80, 'httpd': 80, 'caddy': 80}.get(image)
 
 
@@ -218,6 +241,15 @@ def analyze_files(files):
     env_vars = {}
     unknowns = []
     entries, commands, roots, generated = [], {}, {}, set()
+    packages, uses, root_build = {}, {}, False  # Package name to folder, and folder to the packages it uses.
+
+    def build_order(directory, done):
+        """The folders to build for an app: the packages of this repo it uses first, itself last."""
+        if directory in done:
+            return []
+        done.add(directory)
+        first = [folder for name in uses.get(directory, []) if name in packages for folder in build_order(packages[name], done)]
+        return [*first, directory]
 
     def service_at(directory):
         if directory not in services:
@@ -258,6 +290,12 @@ def analyze_files(files):
                 pkg = {}
             prod = list(_table(pkg, 'dependencies'))
             dev = list(_table(pkg, 'devDependencies'))
+            uses[directory] = [*prod, *dev, *_table(pkg, 'peerDependencies'), *_table(pkg, 'optionalDependencies')]
+            if directory == '.':
+                script = _table(pkg, 'scripts').get('build')
+                root_build = isinstance(script, str) and script != ''
+            elif isinstance(pkg.get('name'), str) and PLAIN_PATH.fullmatch(directory):
+                packages[pkg['name']] = directory
             start = _table(pkg, 'scripts').get('start')
             # A development server is not a way to run the app for its users.
             has_start = isinstance(start, str) and start != '' and not re.search(r'\b(ng serve|vue-cli-service serve|expo start)\b', start)
@@ -327,7 +365,7 @@ def analyze_files(files):
             service = service_at(directory)
             service['hasDockerfile'] = True
             service['runtime'] = service['runtime'] or 'container'
-            service['port'] = _dockerfile_port(text)
+            service['port'] = dockerfile_port(text)
             # Only the ones written to build from the whole repo. Older ones expect just the app's own folder.
             if text.startswith('# Generated by Cloudhop') and re.search(rf'^WORKDIR /app/{re.escape(directory)}\s*$', text, re.MULTILINE):
                 generated.add(directory)
@@ -368,8 +406,8 @@ def analyze_files(files):
             service['start'] = _python_start(service, entries)
         # A Dockerfile Cloudhop wrote earlier still needs the whole repo to build.
         own = service['hasDockerfile'] and service['path'] not in generated
-        if service['runtime'] == 'node' and not own and service['path'] != '.' and '.' in roots and re.fullmatch(r'[A-Za-z0-9_./-]+', service['path']):
-            service['workspace'] = roots['.']
+        if service['runtime'] == 'node' and not own and service['path'] != '.' and '.' in roots and PLAIN_PATH.fullmatch(service['path']):
+            service['workspace'] = {**roots['.'], 'rootBuild': root_build, 'order': build_order(service['path'], set())}
 
     # The start script of a workspace root starts the apps inside it, and Python files without a web framework (scripts,
     # notebooks) are not an app: neither is a service of its own next to a real one.

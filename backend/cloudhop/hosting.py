@@ -20,7 +20,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from . import net
-from .analyze import STATIC_OUTPUT
+from .analyze import STATIC_OUTPUT, dockerfile_port
 from .errors import RepoError
 
 # Where a site can run. "move_to" marks targets Cloudhop can create today; the rest are coming soon.
@@ -905,8 +905,7 @@ class FlyIO:
         files = []
         args = {key: value for key, value in (build_args or {}).items() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key)}
         if dockerfile:
-            exposed = re.search(r'^\s*EXPOSE\s+(\d+)', dockerfile, re.IGNORECASE | re.MULTILINE)
-            port = int(exposed.group(1)) if exposed else 8080
+            port = dockerfile_port(dockerfile) or 8080
         else:
             build = settings.get('buildCommand') or 'npm run build'
             output = (settings.get('outputDirectory') or 'dist').strip('/')

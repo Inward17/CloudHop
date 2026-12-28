@@ -42,6 +42,14 @@ SHAPES = {
     'yarn workspaces': {'package.json': pkg(workspaces=['apps/*', 'packages/*'], packageManager='yarn@4.5.0'), 'apps/api/package.json': EXPRESS, 'packages/ui/package.json': pkg()},
     'example next to the app': {'requirements.txt': 'fastapi\n', 'docs/app.py': 'from fastapi import FastAPI\napp = FastAPI()\n',
                                 'src/shop/main.py': 'from fastapi import FastAPI\napi = FastAPI()\n'},
+    'app listed before its packages': {'package.json': pkg(workspaces=['apps/*', 'packages/*']), 'apps/api/package.json': pkg(['express', '@x/ui'], scripts={'start': 'x'}),
+                                      'packages/ui/package.json': pkg(['@x/core'], name='@x/ui'), 'packages/core/package.json': pkg(dev=['@x/ui'], name='@x/core'),
+                                      'packages/other/package.json': pkg(name='@x/other')},
+    'root build script': {'package.json': pkg(workspaces=['apps/*'], scripts={'build': 'node build-all.js'}), 'apps/api/package.json': EXPRESS},
+    'development stage': {'Dockerfile': 'FROM node AS dev\nENV PORT=5173\nEXPOSE $PORT\nFROM nginx\nCOPY --from=dev /app /site\nEXPOSE 80\n'},
+    'development stage and no port': {'Dockerfile': 'FROM node AS dev\nEXPOSE 5173\nFROM nginx:alpine\n'},
+    'port of an inherited stage': {'Dockerfile': 'ARG WEB=7000\nFROM node AS Base\nARG WEB\nENV PORT=4100\nEXPOSE $PORT\nFROM base AS test\nEXPOSE 9999\nFROM base\nCMD x\n'},
+    'port from before the first stage': {'Dockerfile': 'ARG WEB=7000\nFROM node\nARG WEB\nEXPOSE $WEB\n'},
     'only examples': {'examples/requirements.txt': 'fastapi\n', 'examples/app.py': 'from fastapi import FastAPI\nshow = FastAPI()\n'},
     'npm workspaces': {'package.json': pkg(workspaces=['apps/*']), 'apps/site/package.json': pkg(dev=['vite'])},
     'pnpm': {'package.json': '{}', 'pnpm-workspace.yaml': '', 'apps/api/package.json': EXPRESS},
@@ -118,13 +126,19 @@ def test_scripts_next_to_an_app_are_left_out_and_said():
     assert any(note.startswith('tools: left out') for note in service_map['unknowns'])
 
 
-@pytest.mark.parametrize('name, build', [('turbo and pnpm', 'npx turbo run build --filter=./apps/web'), ('pnpm', 'pnpm --filter "./apps/api..." run'), ('npm workspaces', '--workspaces'), ('yarn workspaces', '--workspaces')])
+@pytest.mark.parametrize('name, build', [('turbo and pnpm', 'npx turbo run build --filter=./apps/web'), ('pnpm', 'pnpm --filter "./apps/api..." run'), ('npm workspaces', 'npm --prefix apps/site run build'), ('yarn workspaces', 'npm --prefix apps/api run build')])
 def test_a_workspace_app_builds_from_the_whole_repo(name, build):
     service_map = read(name)
     assert len(service_map['services']) == 1, 'the root only starts the apps inside it'
     path = service_map['services'][0]['path']
     assert build in dockerfile_for(service_map['services'][0])
     assert f'    build:\n      context: ./src\n      dockerfile: {path}/Dockerfile\n' in compose_for(service_map)
+
+
+def test_packages_are_built_before_the_app_that_uses_them():
+    text = dockerfile_for(read('app listed before its packages')['services'][0])
+    assert 'RUN ' + ' && '.join(f'npm --prefix {folder} run build --if-present' for folder in ('packages/core', 'packages/ui', 'apps/api')) + '\n' in text
+    assert 'RUN npm run build && npm --prefix apps/api run build --if-present\n' in dockerfile_for(read('root build script')['services'][0])
 
 
 def test_yarn_installs_packages_where_npm_and_node_find_them():
@@ -162,7 +176,8 @@ def test_development_databases_next_to_postgres_do_not_stop_a_deploy_or_a_switch
     assert sum('development tool' in note for note in service_map['unknowns']) == 2
 
 
-@pytest.mark.parametrize('name, port', [('expose a variable', 8080), ('expose a default', 4000), ('unprivileged nginx', 8080), ('no port', None)])
+@pytest.mark.parametrize('name, port', [('expose a variable', 8080), ('expose a default', 4000), ('unprivileged nginx', 8080), ('no port', None),
+                                        ('development stage', 80), ('development stage and no port', 80), ('port of an inherited stage', 4100), ('port from before the first stage', 7000)])
 def test_dockerfile_port(name, port):
     service_map = read(name)
     assert service_map['services'][0]['port'] == port

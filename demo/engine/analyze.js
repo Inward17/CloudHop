@@ -90,6 +90,7 @@ const MAX_ENTRY_FILES = 10;
 export const BUILT_IN = ['node', 'python', 'static']; // Runtimes generate.dockerfileFor can write a Dockerfile for.
 // Where each static framework's build puts the site. Angular's folder is named after the project, so it is looked up.
 export const STATIC_OUTPUT = { 'Create React App': 'build', SvelteKit: 'build', Angular: null };
+const PLAIN_PATH = /^[A-Za-z0-9_./-]+$/; // Safe to write in a Dockerfile command.
 const PRISMA = { postgresql: 'postgres', postgres: 'postgres', mysql: 'mysql', mongodb: 'mongodb', sqlite: 'sqlite' };
 // Frameworks whose build output starts the same way in every project, for a package.json without a start script.
 const NODE_START = { 'Next.js': ['npx', 'next', 'start'], Nuxt: ['node', '.output/server/index.mjs'] };
@@ -130,9 +131,33 @@ function lineOf(text, needle) {
 // A package.json section, or {} when it is missing or not an object (repo content is untrusted).
 const table = (obj, key) => (obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key]) ? obj[key] : {});
 
+// The part of a Dockerfile that ends up running: its last stage, then the earlier stages that one is built from. Also the
+// image it all starts from, and the lines before the first FROM.
+function finalStage(text) {
+  let shared = '';
+  let last = null;
+  const named = new Map();
+  for (const part of text.split(/^(?=[ \t]*FROM[ \t])/im)) {
+    const start = part.match(/^[ \t]*FROM[ \t]+(?:--[^ \t\r\n]+[ \t]+)*([^ \t\r\n]+)(?:[ \t]+AS[ \t]+([^ \t\r\n]+))?/i);
+    if (!start) {
+      shared += part;
+      continue;
+    }
+    const parent = named.get(start[1].toLowerCase());
+    last = { part, image: parent ? parent.image : start[1], parent };
+    if (start[2]) named.set(start[2].toLowerCase(), last);
+  }
+  const image = last?.image ?? '';
+  const parts = [];
+  for (; last; last = last.parent) parts.push(last.part);
+  return [parts.join('\n'), image, shared];
+}
+
 // The first TCP port of the first EXPOSE that names one, also through a variable set in the same file. A web server image
-// that names none listens on its usual port.
-function dockerfilePort(text) {
+// that names none listens on its usual port. Stages that only build or test the app do not count.
+function dockerfilePort(file) {
+  const [stage, base, shared] = finalStage(file);
+  const text = `${stage}\n${shared}`;
   const tokens = [...text.matchAll(/^[ \t]*EXPOSE[ \t]+([^\r\n]+)/gim)].flatMap(([, ports]) => ports.split('#')[0].split(/\s+/).filter(Boolean)).slice(0, 50);
   for (let token of tokens) {
     const variable = token.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([0-9]{1,5}))?\}|([A-Za-z_][A-Za-z0-9_]*))(?:\/tcp)?$/);
@@ -143,7 +168,7 @@ function dockerfilePort(text) {
     const port = Number(token.match(/^([0-9]{1,5})(?:\/tcp)?$/i)?.[1]);
     if (port >= 1 && port <= 65535) return port;
   }
-  const image = [...text.matchAll(/^[ \t]*FROM[ \t]+(?:--[^ \t\r\n]+[ \t]+)*([^ \t\r\n]+)/gim)].at(-1)?.[1].split('/').at(-1).split(/[:@]/)[0].toLowerCase();
+  const image = base.split('/').at(-1).split(/[:@]/)[0].toLowerCase();
   return new Map([['nginx-unprivileged', 8080], ['nginx', 80], ['httpd', 80], ['caddy', 80]]).get(image) ?? null;
 }
 
@@ -190,6 +215,17 @@ export function analyzeFiles(files) {
   const commands = new Map();
   const roots = new Map();
   const generated = new Set();
+  const packages = new Map(); // Package name to folder.
+  const uses = new Map(); // Folder to the packages it uses.
+  let rootBuild = false;
+
+  // The folders to build for an app: the packages of this repo it uses first, itself last.
+  const buildOrder = (dir, done) => {
+    if (done.has(dir)) return [];
+    done.add(dir);
+    const first = (uses.get(dir) ?? []).filter((name) => packages.has(name)).flatMap((name) => buildOrder(packages.get(name), done));
+    return [...first, dir];
+  };
 
   const serviceAt = (dir) => {
     if (!services.has(dir)) {
@@ -233,7 +269,10 @@ export function analyzeFiles(files) {
       const prod = Object.keys(table(pkg, 'dependencies'));
       const dev = Object.keys(table(pkg, 'devDependencies'));
       const all = [...prod, ...dev];
-      const { start } = table(pkg, 'scripts');
+      uses.set(dir, [...all, ...Object.keys(table(pkg, 'peerDependencies')), ...Object.keys(table(pkg, 'optionalDependencies'))]);
+      const { start, build } = table(pkg, 'scripts');
+      if (dir === '.') rootBuild = typeof build === 'string' && build !== '';
+      else if (typeof pkg.name === 'string' && PLAIN_PATH.test(dir)) packages.set(pkg.name, dir);
       // A development server is not a way to run the app for its users.
       const hasStart = typeof start === 'string' && start !== '' && !/\b(ng serve|vue-cli-service serve|expo start)\b/.test(start);
       const manager = String(pkg.packageManager || '').split('@')[0];
@@ -328,7 +367,9 @@ export function analyzeFiles(files) {
     }
     // A Dockerfile Cloudhop wrote earlier still needs the whole repo to build.
     const own = service.hasDockerfile && !generated.has(service.path);
-    if (service.runtime === 'node' && !own && service.path !== '.' && roots.has('.') && /^[A-Za-z0-9_./-]+$/.test(service.path)) service.workspace = roots.get('.');
+    if (service.runtime === 'node' && !own && service.path !== '.' && roots.has('.') && PLAIN_PATH.test(service.path)) {
+      service.workspace = { ...roots.get('.'), rootBuild, order: buildOrder(service.path, new Set()) };
+    }
   }
 
   // The start script of a workspace root starts the apps inside it, and Python files without a web framework (scripts,
