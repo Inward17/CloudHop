@@ -14,6 +14,18 @@ DAILY_REPORT_HOUR = 6
 REPORT_WAIT_MS = 2 * 3600 * 1000  # How long a daily refresh may take before it is asked for again.
 
 
+RUN_BLOCKS_MS = 3 * 3600 * 1000  # A pipeline run stops after 90 minutes; an older one that never finished is stuck.
+
+
+def blocks_report(run, now):
+    if run['status'] != 'in_progress':
+        return run['status'] != 'completed'  # One that waits for a reviewer or a machine can still start, so do not add another.
+    try:
+        return now - datetime.fromisoformat(run['startedAt']).timestamp() * 1000 < RUN_BLOCKS_MS
+    except (KeyError, TypeError, ValueError):  # No start time to judge by.
+        return True
+
+
 async def daily_report(row, when):
     """The daily data refresh, from DAILY_REPORT_HOUR (UTC) on: any later tick that day catches up if one was missed.
     Like an action the user approves, it waits while another run is going and reserves its slot, so it never races one."""
@@ -25,7 +37,7 @@ async def daily_report(row, when):
     if db.one("SELECT 1 FROM runs WHERE project_id = ? AND action = 'report' AND at >= ? AND status IN ('requested', 'reported')", row['id'], day_start):
         return
     adapter, cred, info = await project_access(row)
-    if any(run['status'] != 'completed' for run in await adapter.runs(cred, row['repo'])):
+    if any(blocks_report(run, now) for run in await adapter.runs(cred, row['repo'])):
         return  # The next tick tries again.
     request_id = random_token()[:32]
     started = now_ms()
@@ -47,6 +59,13 @@ async def daily_report(row, when):
 # "late" after two missed runs. Reachable sites answer in well under a second, so the real limit is much higher.
 CHECK_CONCURRENCY = 20
 REPORT_CONCURRENCY = 5
+PRUNE_ROWS = 500
+
+
+async def prune(table, before):
+    """Deletes old rows a few at a time and lets requests in between: 400,000 at once would hold every page for seconds."""
+    while db.run(f'DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE at < ? LIMIT {PRUNE_ROWS})', before) == PRUNE_ROWS:
+        await asyncio.sleep(0)
 
 
 async def scheduled(when_ms=None):
@@ -66,8 +85,8 @@ async def scheduled(when_ms=None):
     for result in results:
         if isinstance(result, Exception):
             log.warning('scheduled job: %s', result)
-    db.run('DELETE FROM checks WHERE at < ?', now_ms() - 7 * DAY)
-    db.run('DELETE FROM reports WHERE at < ?', now_ms() - REPORT_DAYS * DAY)
+    await prune('checks', now_ms() - 7 * DAY)
+    await prune('reports', now_ms() - REPORT_DAYS * DAY)
     db.run('DELETE FROM sessions WHERE expires_at < ?', now_ms())
     oplog.prune(now_ms())
 

@@ -28,7 +28,14 @@ createServer((req, res) => {
     req.pipe(upstream);
     return;
   }
-  let file = resolve(ROOT, '.' + decodeURIComponent(new URL(req.url, 'http://x').pathname));
+  let path;
+  try {
+    path = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+  } catch { // A broken address like /%E0%A4%A would otherwise stop the server.
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('That address is not valid.');
+    return;
+  }
+  let file = resolve(ROOT, '.' + path);
   // Only files inside public/; anything else gets the app page.
   if (!file.startsWith(ROOT) || !existsSync(file) || statSync(file).isDirectory()) file = join(ROOT, 'index.html');
   res.writeHead(200, { ...HEADERS, 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream', 'Cache-Control': 'no-cache' });

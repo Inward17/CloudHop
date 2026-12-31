@@ -508,7 +508,10 @@ async function handle(method, path, query, body) {
       return { domain: domain || null };
     }
     const domain = item.hosting.domain ?? fail(400, 'Save a domain first');
-    const sub = domain.split('.').length > 2 ? domain.split('.')[0] : '@';
+    // As split_domain in hosting.py: the zone has one label more under country endings like co.uk.
+    const labels = domain.split('.');
+    const size = labels.length > 2 && labels.at(-1).length === 2 && ['ac', 'co', 'com', 'edu', 'go', 'gob', 'gov', 'govt', 'ltd', 'mil', 'ne', 'net', 'or', 'org', 'plc', 'sch'].includes(labels.at(-2)) ? 3 : 2;
+    const sub = labels.slice(0, -size).join('.') || '@';
     let records;
     if (item.kind === 'platform') {
       const current = item.hosting.current ?? fail(400, 'Tell Cloudhop where the site runs first');
@@ -519,7 +522,7 @@ async function handle(method, path, query, body) {
       records = [{ type: 'A', name: sub, content: match.slice(1, 5).join('.') }];
     }
     const replace = item.kind === 'platform' ? [{ id: 'r1', type: 'CNAME', content: 'docs-demo.pages.dev' }] : [];
-    return { domain, records, supported: true, cloudflare: { managedHere: true, account: 'demo-org', replace, records } };
+    return { domain, records, supported: true, cloudflare: { managedHere: true, zoneName: labels.slice(-size).join('.'), account: 'demo-org', replace, records } };
   }
   const rotate = path.match(/^\/projects\/([\w-]+)\/report-token$/);
   if (rotate && method === 'POST') {

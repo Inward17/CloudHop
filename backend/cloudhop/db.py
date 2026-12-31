@@ -34,6 +34,8 @@ CREATE INDEX IF NOT EXISTS checks_by_time ON checks (at);
 -- Failed checks are few. The logs find outages from these instead of reading a week of good ones.
 CREATE INDEX IF NOT EXISTS checks_down ON checks (project_id, at) WHERE ok = 0;
 CREATE INDEX IF NOT EXISTS reports_by_project ON reports (project_id, at);
+-- For the same cleanup, as checks_by_time.
+CREATE INDEX IF NOT EXISTS reports_by_time ON reports (at);
 CREATE INDEX IF NOT EXISTS reports_chain_order ON reports (project_id, id);
 CREATE TABLE IF NOT EXISTS project_secrets (project_id TEXT NOT NULL, name TEXT NOT NULL, value_enc TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (project_id, name));
 CREATE TABLE IF NOT EXISTS moves (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, plan TEXT NOT NULL, state TEXT NOT NULL DEFAULT '{}');
