@@ -1370,9 +1370,12 @@ function costLine(change) {
 }
 
 // fromLink: the command came from an address (#/p/<id>?ask=...), which anyone can write, so the dialog says so.
-async function propose(project, command, afterRun, onReply, fromLink = false) {
+// stillHere comes with a request from a link (#/p/<id>?ask=...): whether its page is still the one on screen.
+async function propose(project, command, afterRun, onReply, stillHere = null) {
   try {
     const proposal = await api(`/projects/${project.id}/command`, { method: 'POST', body: { text: command } });
+    // The answer can take a while. Over another page it would ask to approve something for a project not on screen.
+    if (stillHere && !stillHere()) return;
     onReply?.('');
     if (proposal.reply) {
       if (onReply) onReply(proposal.reply);
@@ -1397,10 +1400,11 @@ async function propose(project, command, afterRun, onReply, fromLink = false) {
       showToast('Started. Follow progress in Deployments.', 'info');
       afterRun?.();
     });
-    const cancel = el('button', { type: 'button', className: 'ghost', onclick: () => proposalDialog.close() }, 'Cancel');
+    const cancel = el('button', { type: 'button', className: 'ghost', autofocus: !confirm, onclick: () => proposalDialog.close() }, 'Cancel'); // Enter must not approve by accident.
     proposalDialog.replaceChildren(el('div', { className: 'proposal' },
       el('div', { className: 'row' }, el('div', { className: `icon-box ${destructive ? 'warn' : ''}` }, icon(destructive ? 'alert' : 'bolt', 18)), text('h2', proposal.summary, 'grow')),
-      fromLink ? notice('A link asked for this, for example from your AI assistant. Approve it only if you expected it.') : null,
+      project.repo ? text('p', project.repo, 'muted') : null,
+      stillHere ? notice('A link asked for this, for example from your AI assistant. Approve it only if you expected it.') : null,
       costLine(proposal.costChange),
       proposal.warnings.length ? el('ul', {}, ...proposal.warnings.map((warning) => text('li', warning))) : null,
       confirm,
@@ -2647,7 +2651,7 @@ async function route() {
       clearTimeout(skeletonTimer);
       if (ask && current()) {
         history.replaceState(null, '', `#/${path}`);
-        await propose(projectsCache.find((project) => project.id === parts[1]) ?? { id: parts[1] }, ask.slice(0, 200), undefined, undefined, true);
+        await propose(projectsCache.find((project) => project.id === parts[1]) ?? { id: parts[1] }, ask.slice(0, 200), undefined, undefined, current);
       }
     }
     // The homepage's buttons lead to #/signin, also for someone who is signed in already.

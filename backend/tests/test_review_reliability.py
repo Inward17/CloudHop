@@ -161,3 +161,10 @@ def test_a_refresh_is_not_counted_as_done_when_its_report_was_not_saved():
     sent = client.post('/api/report', json={'event': 'report', 'cloud': 'aws', 'requestId': 'daily'}, headers={'Authorization': 'Bearer report-token'})
     assert sent.status_code == 500
     assert db.one("SELECT status FROM runs WHERE id = 'daily'")['status'] == 'requested', 'retried later, not skipped'
+
+
+def test_a_run_that_waited_long_for_a_reviewer_still_blocks_the_daily_refresh():
+    # The code host's start time is when the run was made, also when it waited hours for approval before it ran.
+    now = int(datetime(2026, 12, 10, 12, tzinfo=timezone.utc).timestamp() * 1000)
+    assert jobs.blocks_report({'status': 'in_progress', 'startedAt': '2026-12-10T02:00:00Z'}, now) is True
+    assert jobs.blocks_report({'status': 'in_progress', 'startedAt': '2026-12-09T11:00:00Z'}, now) is False

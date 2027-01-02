@@ -437,6 +437,9 @@ def test_the_daily_cap_counts_model_calls_not_requests(web, monkeypatch):
     assert ask(web, project_id) == {'reply': 'Fine.'}
     ask(web, project_id)
     assert len(fake.requests) == 3, 'the fourth call is over the cap'
+    used = sum(len(calls) for calls in agent._recent_calls.values())
+    ask(web, project_id)
+    assert sum(len(calls) for calls in agent._recent_calls.values()) == used, 'a refused request does not use up the hourly limit'
 
 
 @pytest.mark.parametrize('listed', [httpx.Response(200, text='<html>busy</html>'), httpx.Response(200, json=['my-model']), httpx.Response(200, json={'data': 5}), httpx.Response(200, json='x')])

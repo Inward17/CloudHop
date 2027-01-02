@@ -46,6 +46,8 @@ CASES = [
     [{'path': 'package.json', 'text': '[1, 2]'}],
     [{'path': 'package.json', 'text': json.dumps({'dependencies': 'next', 'scripts': ['start']})}],
     [{'path': 'package.json', 'text': json.dumps({'dependencies': {'toString': '1', 'constructor': '1'}, 'scripts': {'start': 'x'}})}],
+    *([{'path': 'package.json', 'text': json.dumps({'workspaces': ['a'], 'packageManager': manager})}, {'path': 'a/package.json', 'text': json.dumps({'name': 'a', 'dependencies': {'express': '4'}, 'scripts': {'start': 'node .'}})}]
+      for manager in (['pnpm@9'], {'pnpm': 9}, 9, True)),
     [{'path': 'Dockerfile', 'text': 'FROM node\nEXPOSE 53/udp 8080/tcp # web\nEXPOSE 9000'}],
     [{'path': 'Dockerfile', 'text': 'FROM node\nEXPOSE 0 99999 123456 8080/TCP\nEXPOSE 9000'}],
     [{'path': 'Dockerfile', 'text': 'FROM node\nEXPOSE 0\nEXPOSE 65536 65535'}],

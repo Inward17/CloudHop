@@ -14,7 +14,9 @@ DAILY_REPORT_HOUR = 6
 REPORT_WAIT_MS = 2 * 3600 * 1000  # How long a daily refresh may take before it is asked for again.
 
 
-RUN_BLOCKS_MS = 3 * 3600 * 1000  # A pipeline run stops after 90 minutes; an older one that never finished is stuck.
+# A pipeline run stops after 90 minutes, but the code host counts from when it was made, so that includes the time it
+# waited for a reviewer. One older than a day that never finished is stuck.
+RUN_BLOCKS_MS = 24 * 3600 * 1000
 
 
 def blocks_report(run, now):

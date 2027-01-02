@@ -183,15 +183,20 @@ def _take_quota(user_id):
         calls.popleft()
     if len(calls) >= HOURLY_LIMIT:
         raise AgentError('The agent has reached its hourly limit. Try again later.')
+    _check_daily_cap(now)  # Before this request counts: one that is refused costs the user nothing.
     calls.append(now)
 
 
-def _count_model_call():
-    now = time.monotonic()
+def _check_daily_cap(now):
     while _all_calls and now - _all_calls[0] > 86400:
         _all_calls.popleft()
     if len(_all_calls) >= DAILY_LIMIT:
         raise AgentError("The agent has reached today's limit. Add your own model key in Accounts, or try again tomorrow.")
+
+
+def _count_model_call():
+    now = time.monotonic()
+    _check_daily_cap(now)
     _all_calls.append(now)
 
 

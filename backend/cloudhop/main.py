@@ -107,19 +107,31 @@ async def watch_requests(request, call_next):
     return response
 
 
-@app.get('/api/health')
-def health():
-    """For load balancers and uptime monitors: 200 when the process, its database and its background job work, else 503.
-    Public, so it says nothing beyond those three answers."""
+@app.get('/api/health/container')
+def container_health():
+    """For Docker's own check, which may restart the container: as /api/health, but a background job that is only late
+    counts as working. A restart would not make it faster, and would stop moves in progress."""
+    return health(fine=('ok', 'starting', 'off', 'late'))
+
+
+def health(fine):
     try:
         database = 'ok' if db.one('SELECT 1 AS ok')['ok'] == 1 else 'failing'
     except Exception:
         log.exception('health check: database')
         database = 'failing'
     jobs = jobs_state()
-    ok = database == 'ok' and jobs in ('ok', 'starting', 'off')
+    ok = database == 'ok' and jobs in fine
     return JSONResponse({'ok': ok, 'checks': {'process': 'ok', 'database': database, 'backgroundJobs': jobs}, 'lastJobRunAt': JOBS['lastRun']},
                         status_code=200 if ok else 503)
+
+
+@app.get('/api/health')
+def public_health():
+    """For load balancers and uptime monitors: 200 when the process, its database and its background job work, else 503.
+    Public, so it says nothing beyond those three answers."""
+    return health(fine=('ok', 'starting', 'off'))
+
 
 for _routes in (signin, accounts, projects, moves, logs, mcp):
     app.include_router(_routes.router)
