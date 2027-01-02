@@ -403,11 +403,12 @@ class GitLab:
         await http(f'{self.project(repo)}/pipeline', cred['auth'], method='POST', body={'ref': info['defaultBranch'], 'variables': _variables(inputs)})
 
     async def runs(self, cred, repo):
+        # Cloudhop's file names its pipelines; one without that name is the user's own.
         pipelines = await http(f'{self.project(repo)}/pipelines?per_page=10', cred['auth'])
         return [{
-            'id': pipeline['id'], 'title': pipeline.get('name') or f"Pipeline {pipeline['id']}", 'url': pipeline.get('web_url'), 'startedAt': pipeline.get('created_at'),
+            'id': pipeline['id'], 'title': pipeline['name'], 'url': pipeline.get('web_url'), 'startedAt': pipeline.get('created_at'),
             **_status_from(pipeline['status'] in ('created', 'pending', 'running', 'preparing', 'waiting_for_resource'), pipeline['status'] == 'success', pipeline['status'] == 'failed'),
-        } for pipeline in pipelines if not pipeline.get('name') or pipeline['name'].startswith('cloudhop')]
+        } for pipeline in pipelines if (pipeline.get('name') or '').startswith('cloudhop')]
 
     async def list_repos(self, cred, account=None):
         return [project['path_with_namespace'] for project in await http(f'{self.API}/projects?membership=true&simple=true&per_page=100&order_by=last_activity_at', cred['auth'])]

@@ -428,3 +428,32 @@ def test_an_edited_activity_row_breaks_the_chain(web):
     broken = db.verify_chain(project_id)
     assert broken['ok'] is False and broken['brokenAt'] == middle
     assert web.get('/api/projects/nope/activity/verify').status_code == 404
+
+
+def test_the_daily_cap_counts_model_calls_not_requests(web, monkeypatch):
+    project_id = project(web, ['gcp'])
+    monkeypatch.setattr(agent, 'DAILY_LIMIT', 3)
+    fake = claude(monkeypatch, tool('recent_activity'), says('Fine.'), tool('recent_activity'), says('never'))
+    assert ask(web, project_id) == {'reply': 'Fine.'}
+    ask(web, project_id)
+    assert len(fake.requests) == 3, 'the fourth call is over the cap'
+    used = sum(len(calls) for calls in agent._recent_calls.values())
+    ask(web, project_id)
+    assert sum(len(calls) for calls in agent._recent_calls.values()) == used, 'a refused request does not use up the hourly limit'
+
+
+@pytest.mark.parametrize('listed', [httpx.Response(200, text='<html>busy</html>'), httpx.Response(200, json=['my-model']), httpx.Response(200, json={'data': 5}), httpx.Response(200, json='x')])
+def test_an_odd_model_list_is_a_clear_error(web, fake_hosts, listed):
+    fake_hosts({**ROUTES, 'GET api.openai.com/v1/models': listed})
+    answer = save_openai(web)
+    assert answer.status_code < 500 and 'does not understand' in answer.json()['error']
+
+
+@pytest.mark.parametrize('message', [
+    'text', {'tool_calls': 5}, {'tool_calls': ['x']}, {'tool_calls': [{'id': 'c'}]}, {'tool_calls': [{'function': {'name': 'recent_activity'}}]},
+    {'tool_calls': [{'id': 'c', 'function': 'recent_activity'}]}, {'content': ['Hi.']}])
+def test_an_odd_model_answer_falls_back_to_the_rules(web, fake_hosts, message):
+    project_id = project(web, ['gcp'])
+    hosts_with(fake_hosts, steps=[{'choices': [{'finish_reason': 'stop', 'message': message}]}])
+    save_openai(web)
+    assert ask(web, project_id, 'can you deploy to gcp?')['action'] == 'deploy'

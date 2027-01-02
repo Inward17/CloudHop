@@ -61,3 +61,29 @@ def test_daily_reports_have_their_own_limit_and_do_not_hold_uptime_check_slots(m
     asyncio.run(jobs.scheduled(int(datetime(2026, 12, 10, 7, tzinfo=timezone.utc).timestamp() * 1000)))
     assert state['peak_reports'] == jobs.REPORT_CONCURRENCY
     assert state['peak_both'] > jobs.CHECK_CONCURRENCY, 'running reports must not use up uptime check slots'
+
+
+def test_old_rows_go_in_small_batches_that_let_requests_in_between(monkeypatch):
+    monkeypatch.setattr(jobs, 'PRUNE_ROWS', 10)
+    for at in range(35):
+        db.run("INSERT INTO checks (project_id, at, ok) VALUES ('p', ?, 1)", at)
+        db.run("INSERT INTO reports (project_id, at, event, data) VALUES ('p', ?, 'verified', '{}')", at)
+
+    async def main():
+        turns = 0
+
+        async def someone_else():
+            nonlocal turns
+            while True:
+                turns += 1
+                await asyncio.sleep(0)
+        other = asyncio.create_task(someone_else())
+        for table in ('checks', 'reports'):
+            await jobs.prune(table, 30)
+        other.cancel()
+        return turns
+    assert asyncio.run(main()) >= 6, 'other work runs between batches'
+    for table in ('checks', 'reports'):
+        assert [row['at'] for row in db.all(f'SELECT at FROM {table} ORDER BY at')] == [30, 31, 32, 33, 34]
+        plan = db.all(f'EXPLAIN QUERY PLAN SELECT rowid FROM {table} WHERE at < ? LIMIT 10', 1)
+        assert 'USING COVERING INDEX' in plan[0]['detail'], 'finding old rows never reads the whole table'

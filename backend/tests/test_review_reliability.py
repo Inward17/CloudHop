@@ -42,10 +42,10 @@ def test_deleting_the_profile_or_a_project_removes_its_runs_and_late_reports_wri
 
 class FakeAdapter:
     def __init__(self, busy=False):
-        self.busy, self.triggered = busy, []
+        self.busy, self.triggered, self.started = busy, [], None
 
     async def runs(self, _cred, _repo):
-        return [{'status': 'in_progress' if self.busy else 'completed'}]
+        return [{'status': 'in_progress' if self.busy else 'completed', 'startedAt': self.started}]
 
     async def trigger(self, _cred, _repo, _info, inputs):
         self.triggered.append(inputs)
@@ -65,8 +65,10 @@ def test_the_daily_refresh_catches_up_after_a_missed_tick_runs_once_a_day_and_wa
     monkeypatch.setattr(jobs, 'now_ms', lambda: int(day.replace(hour=7, minute=20).timestamp() * 1000))
 
     asyncio.run(jobs.daily_report(row, day.replace(hour=7, minute=20)))
+    adapter.started = '2026-12-10T06:00:00Z'
+    asyncio.run(jobs.daily_report(row, day.replace(hour=7, minute=20)))
     assert adapter.triggered == [], 'another run is going'
-    adapter.busy = False
+    adapter.started = '2026-12-09T06:00:00Z'  # Stuck since yesterday: it no longer counts.
     asyncio.run(jobs.daily_report(row, day.replace(hour=7, minute=25)))
     assert [inputs['action'] for inputs in adapter.triggered] == ['report'], '07:25 catches up the missed 06:00 tick'
     asyncio.run(jobs.daily_report(row, day.replace(hour=9)))
@@ -159,3 +161,10 @@ def test_a_refresh_is_not_counted_as_done_when_its_report_was_not_saved():
     sent = client.post('/api/report', json={'event': 'report', 'cloud': 'aws', 'requestId': 'daily'}, headers={'Authorization': 'Bearer report-token'})
     assert sent.status_code == 500
     assert db.one("SELECT status FROM runs WHERE id = 'daily'")['status'] == 'requested', 'retried later, not skipped'
+
+
+def test_a_run_that_waited_long_for_a_reviewer_still_blocks_the_daily_refresh():
+    # The code host's start time is when the run was made, also when it waited hours for approval before it ran.
+    now = int(datetime(2026, 12, 10, 12, tzinfo=timezone.utc).timestamp() * 1000)
+    assert jobs.blocks_report({'status': 'in_progress', 'startedAt': '2026-12-10T02:00:00Z'}, now) is True
+    assert jobs.blocks_report({'status': 'in_progress', 'startedAt': '2026-12-09T11:00:00Z'}, now) is False

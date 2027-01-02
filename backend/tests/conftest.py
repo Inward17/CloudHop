@@ -11,8 +11,10 @@ os.environ.update({
     'ADMIN_TOKEN': 'test-admin-token',
     'DATABASE_PATH': ':memory:',
     'CLOUDHOP_SCHEDULER': 'off',
+    'CLOUDHOP_ENV_FILE': 'no-env-file-in-tests',
 })
-for name in ('GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'GITHUB_APP_ID', 'GITHUB_APP_SLUG', 'GITHUB_APP_PRIVATE_KEY', 'ALLOWED_GITHUB_USERS', 'ENCRYPTION_KEY_PREVIOUS'):
+for name in ('GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'GITHUB_APP_ID', 'GITHUB_APP_SLUG', 'GITHUB_APP_PRIVATE_KEY', 'ALLOWED_GITHUB_USERS', 'ENCRYPTION_KEY_PREVIOUS',
+             'GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'AGENT_DAILY_LIMIT'):
     os.environ.pop(name, None)
 
 from cloudhop import net  # noqa: E402
@@ -54,8 +56,11 @@ def fake_hosts():
 
 
 @pytest.fixture(autouse=True)
-def fresh_github_caches():
-    from cloudhop import github, web
+def fresh_memory():
+    from cloudhop import agent, auth, github, web
     github._manifests.clear()
+    auth._admin_failures.clear()  # A test that locks sign-in must not lock it for the next one.
+    agent._recent_calls.clear()
+    agent._all_calls.clear()
     web._answers.clear()
     web._renewing.clear()

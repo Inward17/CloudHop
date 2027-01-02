@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -85,8 +86,12 @@ def test_health_reports_process_database_and_jobs(client, monkeypatch):
     monkeypatch.setitem(jobs.JOBS, 'lastRun', web.now_ms() - jobs.JOB_LATE_MS - 1000)
     response = client.get('/api/health')
     assert response.status_code == 503 and response.json()['checks']['backgroundJobs'] == 'late'
+    # Docker's check may restart the container, which does not help a job that is only late.
+    assert client.get('/api/health/container').status_code == 200
+    assert '/api/health/container' in (Path(__file__).parents[2] / 'Dockerfile').read_text(encoding='utf-8')
     monkeypatch.setitem(jobs.JOBS, 'task', Task(True))
     assert client.get('/api/health').json()['checks']['backgroundJobs'] == 'stopped'
+    assert client.get('/api/health/container').status_code == 503
 
 
 def test_health_is_503_when_the_database_fails(client, monkeypatch):
@@ -95,6 +100,7 @@ def test_health_is_503_when_the_database_fails(client, monkeypatch):
     monkeypatch.setattr(db, 'one', broken)
     response = client.get('/api/health')
     assert response.status_code == 503 and response.json()['checks']['database'] == 'failing'
+    assert client.get('/api/health/container').status_code == 503
 
 
 def test_platform_statuses_follow_each_format_and_are_cached(client, fake_hosts):

@@ -377,3 +377,19 @@ def test_flyio_retry_after_a_secret_failure_creates_no_second_app(client, fake_h
     again = client.get(f'/api/projects/{project}/moves/latest').json()['move']
     assert again['state']['site']['id'] == 'shop', again
     assert sum(call['method'] == 'POST' and call['url'].endswith('/v1/apps') for call in hosts.calls) == 1
+
+
+async def test_a_site_past_the_first_page_is_found(fake_hosts):
+    def cloudflare(request):
+        page = int(request.url.params['page'])
+        assert request.url.params['per_page'] == '10'
+        others = [{'name': f'p{page}-{n}', 'source': None} for n in range(10)]
+        return {'result': others if page < 3 else [PAGES_PROJECT]}
+
+    def koyeb(request):
+        offset = int(request.url.params['offset'])
+        return {'services': [{'id': f's{n}'} for n in range(100)] if offset == 0 else [{'id': 'mine', 'app_id': 'a', 'latest_deployment_id': 'd'}]}
+    fake_hosts({'GET api.cloudflare.com/client/v4/accounts/a1/pages/projects': cloudflare, 'GET api.cloudflare.com/client/v4/accounts': {'result': [{'id': 'a1', 'name': 'Acme'}]},
+                f'GET {KOYEB}/services': koyeb, f'GET {KOYEB}/deployments/d': {'deployment': {'definition': {'git': {'repository': 'github.com/acme/shop'}}}}, f'GET {KOYEB}/apps/a': {'app': {}}})
+    assert [site['name'] for site in await hosting.CloudflarePages().find('t', 'acme/shop')] == ['shop']
+    assert [site['id'] for site in await hosting.Koyeb().find('t', 'acme/shop')] == ['mine']

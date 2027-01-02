@@ -43,7 +43,7 @@ CLOUDS = set(CLOUD_KINDS)
 RANGES = {'24h': (DAY, 48), '7d': (7 * DAY, 56)}
 
 
-def load_env_file(path=BACKEND_DIR / '.env'):
+def load_env_file(path):
     """Local settings file (gitignored). Real environment variables win."""
     if not path.exists():
         return
@@ -53,7 +53,8 @@ def load_env_file(path=BACKEND_DIR / '.env'):
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-load_env_file()
+# The tests point this at a file that does not exist, so a developer's own settings never change their result.
+load_env_file(Path(os.environ.get('CLOUDHOP_ENV_FILE') or BACKEND_DIR / '.env'))
 env = os.environ
 
 

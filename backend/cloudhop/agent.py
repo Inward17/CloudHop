@@ -25,7 +25,8 @@ MAX_TURNS = 8
 MAX_FILE_CHARS = 30_000
 MAX_PATHS = 500
 HOURLY_LIMIT = 30
-# Cap on Cloudhop's own key across all users per day, so open sign-up cannot run up an unbounded bill.
+# Cap on model calls with Cloudhop's own key across all users per day, so open sign-up cannot run up an unbounded bill.
+# One request makes up to MAX_TURNS calls.
 DAILY_LIMIT = int(os.environ.get('AGENT_DAILY_LIMIT') or 500)
 UNAVAILABLE = 'The agent is unavailable right now.'
 
@@ -131,8 +132,11 @@ async def check_key(kind, api_key, model):
             raise KeyRejected(f"{spec['name']} did not accept that key.")
         if not answer.is_success:
             raise AgentError(f"{spec['name']} could not check that key right now. Try again.")
-    listed = answer.json()
-    available = [str(item.get('id', '')).removeprefix('models/') for item in (listed if isinstance(listed, list) else listed.get('data', []))]
+    try:
+        listed = answer.json()
+        available = [str(item.get('id', '')).removeprefix('models/') for item in (listed if isinstance(listed, list) else listed.get('data') or [])]
+    except (ValueError, TypeError, AttributeError) as error:
+        raise AgentError(f"{spec['name']} sent an answer Cloudhop does not understand. Try again.") from error
     if model.removeprefix('models/') not in available:
         raise KeyRejected(f"{spec['name']} has no model {model!r} on this key. Some it offers: {', '.join(available[:12])}")
 
@@ -179,11 +183,20 @@ def _take_quota(user_id):
         calls.popleft()
     if len(calls) >= HOURLY_LIMIT:
         raise AgentError('The agent has reached its hourly limit. Try again later.')
+    _check_daily_cap(now)  # Before this request counts: one that is refused costs the user nothing.
+    calls.append(now)
+
+
+def _check_daily_cap(now):
     while _all_calls and now - _all_calls[0] > 86400:
         _all_calls.popleft()
     if len(_all_calls) >= DAILY_LIMIT:
         raise AgentError("The agent has reached today's limit. Add your own model key in Accounts, or try again tomorrow.")
-    calls.append(now)
+
+
+def _count_model_call():
+    now = time.monotonic()
+    _check_daily_cap(now)
     _all_calls.append(now)
 
 
@@ -287,25 +300,24 @@ async def _converse_compatible(llm, task, project, access, activity, can_propose
         try:
             choice = answer.json()['choices'][0]
             message = choice['message']
-        except (ValueError, KeyError, IndexError, TypeError) as error:
+            calls = [(call['id'], str(call['function']['name']), call['function'].get('arguments') or '{}') for call in message.get('tool_calls') or []]
+            reply = '' if calls else (message.get('content') or '').strip()
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise AgentError('The agent could not answer that.') from error
-        calls = message.get('tool_calls') or []
         if not calls:
-            reply = (message.get('content') or '').strip()
             if not reply or choice.get('finish_reason') not in ('stop', None):
                 raise AgentError('The agent could not answer that.')
             return {'reply': reply}
         results = []
-        for call in calls:
-            name = call['function']['name']
+        for call_id, name, arguments in calls:
             try:
-                arguments = json.loads(call['function'].get('arguments') or '{}')
-            except ValueError:
+                arguments = json.loads(arguments)
+            except (ValueError, TypeError):
                 arguments = None
             if name == 'propose_action' and can_propose and _is_proposal(arguments):
                 return _proposal(arguments, project)
             content, _failed = await _run_tool(tools, name, arguments)
-            results.append({'role': 'tool', 'tool_call_id': call['id'], 'content': content})
+            results.append({'role': 'tool', 'tool_call_id': call_id, 'content': content})
         messages += [message, *results]
     raise AgentError('The agent ran out of steps on that one.')
 
@@ -323,6 +335,8 @@ async def _converse(model, task, project, access, activity, can_propose, own_key
     tools = Tools(access, activity, project['repo'], mcp, used)
     messages = [{'role': 'user', 'content': _opening(task, project)}]
     for _turn in range(MAX_TURNS):
+        if not own_key:
+            _count_model_call()
         try:
             # Prompt caching, and a fallback model if this one declines a request.
             response = await model.beta.messages.create(

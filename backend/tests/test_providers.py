@@ -14,7 +14,7 @@ async def test_gitlab_project_info_tree_merge_request_pipeline_and_runs(fake_hos
         'POST /repository/commits': {'id': 'abc'},
         'POST /merge_requests': {'web_url': 'https://gitlab.com/group/sub/app/-/merge_requests/1'},
         'POST /pipeline': {'id': 9},
-        'GET /pipelines': [{'id': 9, 'name': 'cloudhop deploy aws', 'status': 'running', 'web_url': 'u', 'created_at': 't'}, {'id': 8, 'name': 'other', 'status': 'success'},
+        'GET /pipelines': [{'id': 9, 'name': 'cloudhop deploy aws', 'status': 'running', 'web_url': 'u', 'created_at': 't'}, {'id': 8, 'name': 'other', 'status': 'success'}, {'id': 6, 'name': None, 'status': 'running'},
                            {'id': 7, 'name': 'cloudhop verify aws', 'status': 'failed', 'web_url': 'u2', 'created_at': 't2'}],
         'GET /projects/group%2Fsub%2Fapp': {'path_with_namespace': 'group/sub/app', 'default_branch': 'trunk'},
     })

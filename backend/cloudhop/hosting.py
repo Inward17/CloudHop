@@ -123,11 +123,14 @@ class CloudflarePages:
         accounts = (await _call('GET', f'{self.API}/accounts?per_page=50', token)).get('result') or []
         found = []
         for account in accounts:
-            projects = (await _call('GET', f"{self.API}/accounts/{account['id']}/pages/projects", token)).get('result') or []
-            for project in projects:
-                config = (project.get('source') or {}).get('config') or {}
-                if (project.get('source') or {}).get('type') == 'github' and _same_repo(config.get('owner', ''), config.get('repo_name', ''), repo):
-                    found.append(self.describe(account, project))
+            for page in range(1, 51):  # Cloudflare lists at most 10 projects a page.
+                projects = (await _call('GET', f"{self.API}/accounts/{account['id']}/pages/projects?per_page=10&page={page}", token)).get('result') or []
+                for project in projects:
+                    config = (project.get('source') or {}).get('config') or {}
+                    if (project.get('source') or {}).get('type') == 'github' and _same_repo(config.get('owner', ''), config.get('repo_name', ''), repo):
+                        found.append(self.describe(account, project))
+                if len(projects) < 10:
+                    break
         return found
 
     def describe(self, account, project):
@@ -569,8 +572,12 @@ class Koyeb:
     PORT = 8000  # Koyeb sets PORT for buildpack apps; this is the port it routes to.
 
     async def find(self, token, repo):
-        found = []
-        services = (await _call('GET', f'{self.API}/services?limit=100', token) or {}).get('services') or []
+        found, services = [], []
+        for page in range(10):
+            batch = (await _call('GET', f'{self.API}/services?limit=100&offset={page * 100}', token) or {}).get('services') or []
+            services += batch
+            if len(batch) < 100:
+                break
         for service in services:
             deployment_id = service.get('active_deployment_id') or service.get('latest_deployment_id')
             if not deployment_id:
@@ -1494,7 +1501,7 @@ async def cloudflare_dns_plan(token, domain, records):
         return {'managedHere': False, 'records': records, 'note': f'{zone_name} is not on Cloudflare DNS. Change the record where the domain is registered.'}
     zone = zones[0]
     existing = (await _call('GET', f"{api}/zones/{zone['id']}/dns_records?name={quote(domain)}", token)).get('result') or []
-    return {'managedHere': True, 'zone': zone['id'], 'replace': [{'id': item['id'], 'type': item['type'], 'content': item.get('content')} for item in existing if item['type'] in ('A', 'AAAA', 'CNAME')], 'records': records}
+    return {'managedHere': True, 'zone': zone['id'], 'zoneName': zone_name, 'replace': [{'id': item['id'], 'type': item['type'], 'content': item.get('content')} for item in existing if item['type'] in ('A', 'AAAA', 'CNAME')], 'records': records}
 
 
 def static_site_settings(service_map):

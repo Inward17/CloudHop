@@ -275,7 +275,7 @@ export function analyzeFiles(files) {
       else if (typeof pkg.name === 'string' && PLAIN_PATH.test(dir)) packages.set(pkg.name, dir);
       // A development server is not a way to run the app for its users.
       const hasStart = typeof start === 'string' && start !== '' && !/\b(ng serve|vue-cli-service serve|expo start)\b/.test(start);
-      const manager = String(pkg.packageManager || '').split('@')[0];
+      const manager = (typeof pkg.packageManager === 'string' ? pkg.packageManager : '').split('@')[0];
       if (Object.hasOwn(pkg, 'workspaces') || all.includes('turbo')) {
         roots.set(dir, { manager: roots.get(dir)?.manager ?? (['pnpm', 'yarn'].includes(manager) ? manager : 'npm'), turbo: all.includes('turbo') });
       }

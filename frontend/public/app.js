@@ -1369,9 +1369,13 @@ function costLine(change) {
       text('strong', `$${change.afterRemoving} a month`, tone(change.afterRemoving, change.from))));
 }
 
-async function propose(project, command, afterRun, onReply) {
+// fromLink: the command came from an address (#/p/<id>?ask=...), which anyone can write, so the dialog says so.
+// stillHere comes with a request from a link (#/p/<id>?ask=...): whether its page is still the one on screen.
+async function propose(project, command, afterRun, onReply, stillHere = null) {
   try {
     const proposal = await api(`/projects/${project.id}/command`, { method: 'POST', body: { text: command } });
+    // The answer can take a while. Over another page it would ask to approve something for a project not on screen.
+    if (stillHere && !stillHere()) return;
     onReply?.('');
     if (proposal.reply) {
       if (onReply) onReply(proposal.reply);
@@ -1396,9 +1400,11 @@ async function propose(project, command, afterRun, onReply) {
       showToast('Started. Follow progress in Deployments.', 'info');
       afterRun?.();
     });
-    const cancel = el('button', { type: 'button', className: 'ghost', onclick: () => proposalDialog.close() }, 'Cancel');
+    const cancel = el('button', { type: 'button', className: 'ghost', autofocus: !confirm, onclick: () => proposalDialog.close() }, 'Cancel'); // Enter must not approve by accident.
     proposalDialog.replaceChildren(el('div', { className: 'proposal' },
       el('div', { className: 'row' }, el('div', { className: `icon-box ${destructive ? 'warn' : ''}` }, icon(destructive ? 'alert' : 'bolt', 18)), text('h2', proposal.summary, 'grow')),
+      project.repo ? text('p', project.repo, 'muted') : null,
+      stillHere ? notice('A link asked for this, for example from your AI assistant. Approve it only if you expected it.') : null,
       costLine(proposal.costChange),
       proposal.warnings.length ? el('ul', {}, ...proposal.warnings.map((warning) => text('li', warning))) : null,
       confirm,
@@ -2247,7 +2253,7 @@ function domainCard(project) {
         el('thead', {}, el('tr', {}, text('th', 'Type'), text('th', 'Name'), text('th', 'Value'))),
         el('tbody', {}, ...info.records.map((record) => el('tr', {}, el('td', {}, text('span', record.type, 'badge')), el('td', { className: 'mono' }, record.name), el('td', { className: 'mono' }, record.content)))))),
       cf?.managedHere
-        ? notice(`${info.domain.split('.').slice(-2).join('.')} is on your Cloudflare account${cf.account ? ` (${cf.account})` : ''}. ${cf.replace.length ? `Moving it would replace: ${cf.replace.map((item) => `${item.type} ${item.content}`).join(', ')}.` : 'There is no record for it yet.'} Cloudhop will make this change for you once domain moves are available.`, 'info')
+        ? notice(`${cf.zoneName ?? info.domain} is on your Cloudflare account${cf.account ? ` (${cf.account})` : ''}. ${cf.replace.length ? `Moving it would replace: ${cf.replace.map((item) => `${item.type} ${item.content}`).join(', ')}.` : 'There is no record for it yet.'} Cloudhop will make this change for you once domain moves are available.`, 'info')
         : notice(cf?.note ?? 'Change this where your domain\'s DNS is managed. Cloudhop can make the change itself when the domain is on a Cloudflare account you have added.', 'info'));
   });
   return el('section', { className: 'card stack' },
@@ -2645,7 +2651,7 @@ async function route() {
       clearTimeout(skeletonTimer);
       if (ask && current()) {
         history.replaceState(null, '', `#/${path}`);
-        await propose(projectsCache.find((project) => project.id === parts[1]) ?? { id: parts[1] }, ask.slice(0, 200));
+        await propose(projectsCache.find((project) => project.id === parts[1]) ?? { id: parts[1] }, ask.slice(0, 200), undefined, undefined, current);
       }
     }
     // The homepage's buttons lead to #/signin, also for someone who is signed in already.
