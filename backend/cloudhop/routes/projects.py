@@ -25,7 +25,7 @@ from ..timeutil import js_round, now_ms
 from .moves import move_summary, platform_accounts, platform_token, set_hosting
 from ..web import (
     ACTIONS, CLOUDS, DAY, HOUR, INSTALL_RESERVE_MS, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, REPO_INFO_SECONDS, RESERVE_MS, RUNS_SECONDS, SSLIP_URL, STATE_EVENTS,
-    Session, check_repo_allowed, check_still_allowed, code_access, env, forget_runs, get_row, install_description, parse_credits, project_access, read_json, remembered,
+    Session, check_repo_allowed, check_still_allowed, code_access, env, forget_runs, get_row, install_description, log, parse_credits, project_access, read_json, remembered,
 )
 
 router = APIRouter()
@@ -490,6 +490,17 @@ async def install_in_repo(row):
     return {'prUrl': pr_url, 'portability': portability, 'reachable': not re.search(r'localhost|127\.0\.0\.1', cloudhop_url)}
 
 
+def daily_refresh_of(run, project_id):
+    """The id of Cloudhop's own daily refresh behind a run the code host lists, or None. The refresh a user approves has
+    the same title, so the newest request made before the run was created decides."""
+    try:
+        created = datetime.fromisoformat(run['startedAt']).timestamp() * 1000
+    except (KeyError, TypeError, ValueError):
+        return None
+    asked = db.one("SELECT id, requested_by FROM runs WHERE project_id = ? AND action = 'report' AND at <= ? ORDER BY at DESC LIMIT 1", project_id, created + 60_000)
+    return asked['id'] if asked and asked['requested_by'] == 'cloudhop' else None
+
+
 @router.post('/api/projects/{project_id}/run', status_code=202)
 async def run_action(project_id: str, request: Request, session=Session):
     body = await read_json(request)
@@ -508,13 +519,16 @@ async def run_action(project_id: str, request: Request, session=Session):
         raise RepoError(400, 'Needs a different, connected source cloud')
     adapter, cred, info = await project_access(row)
     # Guardrail: one action at a time per project, so a deploy can never race a switch or a destroy.
+    in_the_way = []
     for run in await adapter.runs(cred, row['repo']):
         if run['status'] == 'completed':
             continue
         if run['status'] in ('waiting', 'queued') and str(run['title']).startswith('cloudhop report ') and hasattr(adapter, 'cancel_run'):
             # The daily cost refresh waits for a reviewer or a machine like any run. It must not hold up what the user asks for.
-            await adapter.cancel_run(cred, row['repo'], run['id'])
-            continue
+            refresh = daily_refresh_of(run, row['id'])
+            if refresh:
+                in_the_way.append((run['id'], refresh))
+                continue
         link = f" {run['url']}" if run.get('url') else ''
         if run['status'] == 'waiting':
             raise RepoError(409, f'An earlier action is waiting for approval on GitHub. Approve or reject it there, then try again:{link}')
@@ -533,6 +547,13 @@ async def run_action(project_id: str, request: Request, session=Session):
                      SELECT ?, ?, ?, ?, ?, ?, ?, 'requested' WHERE NOT EXISTS (SELECT 1 FROM runs WHERE project_id = ? AND at > ? AND status != 'failed')""",
                   request_id, row['id'], action, cloud, source, session['user']['login'], started, row['id'], started - RESERVE_MS):
         raise RepoError(409, 'An action was just started for this project. Wait a minute, then check Deployments.')
+    # Only now that the action goes ahead: a refused one leaves the refresh alone.
+    for run_id, refresh in in_the_way:
+        try:
+            await adapter.cancel_run(cred, row['repo'], run_id)
+            db.run("UPDATE runs SET status = 'failed' WHERE id = ? AND status = 'requested'", refresh)  # Asked for again later that day.
+        except RepoError as error:  # It finished or started meanwhile. The code host runs one at a time, so the action waits for it.
+            log.info('could not cancel the daily refresh: %s', error)
     try:
         await adapter.trigger(cred, row['repo'], info, {'action': action, 'cloud': cloud, 'source': source, 'request': request_id})
     except Exception:
@@ -647,6 +668,7 @@ def billed_servers(row):
     for report in db.all(f"SELECT event, data FROM reports WHERE project_id = ? AND event IN ({', '.join('?' * len(SERVER_EVENTS))}) ORDER BY at, id",
                          row['id'], *SERVER_EVENTS):
         servers = next_servers(servers, {**report_data(report['data']), 'event': report['event']})
+    db.run('UPDATE projects SET servers = ? WHERE id = ? AND servers IS NULL', json.dumps(servers), row['id'])
     return servers
 
 

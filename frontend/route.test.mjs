@@ -67,3 +67,17 @@ for (const unsafe of ['#/signin', '#/denied', '#/', 'https://evil.example/#/p/1'
 store.set('cloudhop-return', 'https://evil.example/');
 assert.equal(takeReturn(), null, 'a tampered value is ignored');
 console.log('route.test.mjs: ok');
+
+// The homepage's buttons lead to #/signin. Someone who is signed in already goes to Home, not to "There is no page here".
+const routeSource = app.match(/async function route\(\) \{[\s\S]*?\r?\n\}/);
+assert.ok(routeSource, 'route not found in app.js');
+for (const [hash, expected] of [['#/signin', 'home'], ['#/denied', 'home'], ['#/', 'home'], ['#/nothing', 'missing']]) {
+  const shown = [];
+  const page = {
+    user: {}, location: { hash, search: '' }, history: { replaceState() {} }, showToast() {}, navTicket: () => () => true, currentProject: null,
+    setTimeout: () => 0, clearTimeout() {}, setPage: () => shown.push('missing'), renderHome: async () => shown.push('home'),
+    el: () => ({}), text: () => ({}), icon: () => ({}), root: { querySelector: () => null }, skeleton() {}, URLSearchParams, projectsCache: [],
+  };
+  await vm.runInNewContext(`${routeSource[0]}\nroute`, page)().catch(() => {});
+  assert.deepEqual(shown, [expected], hash);
+}

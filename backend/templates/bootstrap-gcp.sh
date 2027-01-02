@@ -41,12 +41,14 @@ esac
 AUDIENCE="__GCP_AUDIENCE__"
 STATE="$(gcloud iam workload-identity-pools providers describe ci --project "$PROJECT" --location global --workload-identity-pool "$POOL" --format='value(state)' 2>/dev/null || true)"
 [ "$STATE" != DELETED ] || gcloud iam workload-identity-pools providers undelete ci --project "$PROJECT" --location global --workload-identity-pool "$POOL"
-# An existing provider is updated, so it trusts what this file says and nothing older.
+# An existing provider is updated, so it trusts what this file says and nothing older. The audience is always given, as
+# leaving it out keeps an earlier one. This is the one Google uses when none is set.
+AUDIENCE="${AUDIENCE:-https://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/$POOL/providers/ci}"
 VERB=update-oidc
 [ -n "$STATE" ] || VERB=create-oidc
 again gcloud iam workload-identity-pools providers "$VERB" ci --project "$PROJECT" --location global \
   --workload-identity-pool "$POOL" --issuer-uri "__GCP_ISSUER__" \
-  ${AUDIENCE:+--allowed-audiences "$AUDIENCE"} \
+  --allowed-audiences "$AUDIENCE" \
   --attribute-mapping 'google.subject=assertion.sub' \
   --attribute-condition "__GCP_CONDITION__"
 again gcloud iam service-accounts add-iam-policy-binding "$SA" --project "$PROJECT" --role roles/iam.workloadIdentityUser \

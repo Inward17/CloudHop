@@ -163,6 +163,7 @@ async def check_still_allowed(account, repo, user_id, cred):
 RUNS_SECONDS = 14  # Just under the project page's 15 second poll, so one open page always gets a new list.
 REPO_INFO_SECONDS = 300  # Only a rename changes it.
 _answers = {}  # (what, account id, repo) -> (when it expires, answer)
+_forgotten = 0  # Goes up each time a run list is forgotten.
 
 
 async def remembered(what, seconds, row, ask):
@@ -172,7 +173,10 @@ async def remembered(what, seconds, row, ask):
     kept = _answers.get(key)
     if kept and time.monotonic() < kept[0]:
         return kept[1]
+    before = _forgotten
     answer = await ask()
+    if before != _forgotten:  # A run was started meanwhile, and this answer may be from before it.
+        return answer
     now = time.monotonic()
     if len(_answers) > 10_000:  # Drop expired entries so the cache cannot grow without end.
         for stale in [item for item, (expires, _answer) in _answers.items() if expires <= now]:
@@ -182,7 +186,10 @@ async def remembered(what, seconds, row, ask):
 
 
 def forget_runs(row):
-    """A run was just started, so the next page view must ask for the list again."""
+    """A run was just started, so the next page view must ask for the list again. Answers on their way are not kept
+    either, whichever repo they are for: one counter is enough, and it only costs those one more question."""
+    global _forgotten
+    _forgotten += 1
     _answers.pop(('runs', row['account_id'], row['repo']), None)
 
 

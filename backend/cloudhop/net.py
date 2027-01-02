@@ -60,6 +60,12 @@ def guard(service):
         async def guarded(*args, **kwargs):
             try:
                 return await call(*args, **kwargs)
+            except (httpx.TooManyRedirects, httpx.DecodingError) as error:
+                # An answer came, but not a usable one. Redirects that go round did nothing; an unreadable answer may be
+                # to a request that was carried out, so it counts as no answer and nothing is started a second time.
+                oplog.record('provider_error', f'{service} sent an unusable answer: {type(error).__name__}')
+                kind, status = (RepoError, 502) if isinstance(error, httpx.TooManyRedirects) else (Unreachable, 504)
+                raise kind(status, f'{service} sent an answer Cloudhop does not understand. Try again in a few minutes.') from error
             except httpx.RequestError as error:
                 oplog.record('provider_error', f'{service} did not answer: {type(error).__name__}')
                 raise Unreachable(504, f'{service} is not answering. Try again in a few minutes.') from error

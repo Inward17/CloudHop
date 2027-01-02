@@ -128,7 +128,9 @@ def run(sql, *args):
 @contextlib.contextmanager
 def locked():
     """For a read and the writes that depend on it: nothing else can write in between, in this process or in another one
-    that uses the same file. All of it is saved, or none when it raises. Never await inside."""
+    that uses the same file. All of it is saved, or none when it raises. Never await inside.
+    Only the outermost block does that: one inside it is part of it, so catching an error from an inner block keeps what
+    the inner block had already written."""
     with _lock:
         connection = conn()
         if connection.in_transaction:  # Already inside a locked() block, which saves everything at its end.
