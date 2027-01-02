@@ -43,6 +43,7 @@ jobs:
           node frontend/route.test.mjs
           node frontend/logs.test.mjs
           node frontend/toast.test.mjs
+          node frontend/poll.test.mjs
       - name: Build the demo
         run: node demo/build.js _site && node --check _site/demo/demo.js
 

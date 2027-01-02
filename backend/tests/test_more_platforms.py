@@ -59,6 +59,7 @@ def netlify_routes(sites=()):
         f'GET {NETLIFY}/deploys/dep1': {'state': 'ready'},
         f'PUT {NETLIFY}/sites/site9/disable': '',
         f'POST {NETLIFY}/accounts/acc1/env': [],
+        f'GET {NETLIFY}/accounts/acc1/env?site_id=site1': [],
         f'GET {NETLIFY}/accounts/acc1/env': [{'key': 'API_URL', 'values': [{'value': 'https://api.example.com', 'context': 'all'}], 'is_secret': False},
                                              {'key': 'PREVIEW_ONLY', 'values': [{'value': 'x', 'context': 'deploy-preview'}], 'is_secret': False},
                                              {'key': 'STRIPE_KEY', 'values': [], 'is_secret': True}],
@@ -300,7 +301,8 @@ def test_flyio_uses_the_repos_own_dockerfile_and_its_port(client):
     files = {item['path']: item['content'] for item in hosting.SITES['flyio'].repo_files({'id': 'api'}, {}, 'main', 'FROM python:3.12\nEXPOSE 9000\n')}
     assert set(files) == {'fly.toml', '.github/workflows/cloudhop-fly.yml'}
     assert 'internal_port = 9000' in files['fly.toml'] and 'working-directory' not in files['.github/workflows/cloudhop-fly.yml']
-
+    stages = 'FROM node AS dev\nEXPOSE 5173\nFROM nginx\nEXPOSE 80\n'
+    assert 'internal_port = 80\n' in hosting.SITES['flyio'].repo_files({'id': 'api'}, {}, 'main', stages)[0]['content'], 'the stage that runs'
 
 
 def fly_routes(state, branch='main', config=None, workflow_present=None):

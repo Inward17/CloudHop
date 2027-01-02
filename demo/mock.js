@@ -116,7 +116,7 @@ function runDemoMove(item, move) {
 // Same as the backend's billed_servers: every server the project still pays for, from its deploy, switch, rollback and
 // destroy reports (a switch keeps the old server), or null after a failed switch, when that cannot be known.
 function billedServers(item) {
-  const servers = new Set([item.active, item.previous].filter(Boolean));
+  const servers = new Set([item.active, item.previous].filter((cloud) => CLOUDS.includes(cloud)));
   for (const report of [...reports].filter((entry) => entry.projectId === item.id).sort((a, b) => a.at - b.at)) {
     if (report.event === 'switch_failed') return null;
     if (report.event === 'destroyed') servers.delete(report.cloud);
@@ -277,6 +277,10 @@ function homeProject(item) {
     move: move ? { status: move.status, to: move.plan.to, step: stuck?.[0] ?? null, detail: stuck?.[1].detail ?? null, action: stuck?.[1].action ?? null } : null };
 }
 
+const siteAccounts = (item) => [item.hosting.current?.accountId, item.hosting.previous?.accountId];
+const usedBy = (item) => (CLOUDS.includes(item.kind) ? projectsUsingCloud(item, projects) : projects.filter((p) => p.accountId === item.id || siteAccounts(p).includes(item.id)));
+const projectView = (item) => ({ ...item, servers: billedServers(item) });
+
 async function handle(method, path, query, body) {
   if (path === '/auth/methods') return methods;
   if (path === '/health') return { ok: true, checks: { process: 'ok', database: 'ok', backgroundJobs: 'ok' }, lastJobRunAt: Date.now() - 3 * 60_000 };
@@ -336,7 +340,7 @@ async function handle(method, path, query, body) {
     };
   }
   if (path === '/accounts' && method === 'GET') {
-    return { accounts: accounts.map((item) => ({ ...item, projects: (CLOUDS.includes(item.kind) ? projectsUsingCloud(item, projects) : projects.filter((p) => p.accountId === item.id)).length })), methods };
+    return { accounts: accounts.map((item) => ({ ...item, projects: usedBy(item).length, usedBy: usedBy(item).map((p) => p.repo) })), methods };
   }
   if (path === '/accounts' && method === 'POST') {
     const id = randomToken().slice(0, 12);
@@ -385,6 +389,8 @@ async function handle(method, path, query, body) {
   if (accountMatch && method === 'DELETE') {
     account(accountMatch[1]);
     if (projects.some((p) => p.accountId === accountMatch[1])) fail(409, 'Projects still use this GitHub account. Remove them first.');
+    const sites = projects.filter((p) => siteAccounts(p).includes(accountMatch[1])).map((p) => p.repo);
+    if (sites.length && query.get('confirm') !== 'true') fail(409, `${sites.join(', ')} runs on this account. Without it Cloudhop cannot pause or move that site.`);
     accounts.splice(accounts.findIndex((item) => item.id === accountMatch[1]), 1);
     return { ok: true };
   }
@@ -526,10 +532,12 @@ async function handle(method, path, query, body) {
     const index = projects.findIndex((p) => p.id === removed[1]);
     if (index < 0) fail(404, 'Project not found');
     if (body.confirm !== projects[index].repo) fail(400, 'Type the repo name to confirm');
+    const servers = billedServers(projects[index]);
+    if (servers?.length && body.leaveServers !== true) fail(409, 'This project still has a server, which keeps billing. Remove it under Danger zone first, or say that you will remove it in the cloud yourself.');
     projects.splice(index, 1);
     return { ok: true };
   }
-  if (path === '/projects' && method === 'GET') return { projects };
+  if (path === '/projects' && method === 'GET') return { projects: projects.map(projectView) };
   if (path === '/projects' && method === 'POST') {
     const provider = providerOf(account(body.accountId).kind);
     const name = parseRepoFor(provider, body.repo);
@@ -555,7 +563,7 @@ async function handle(method, path, query, body) {
     const recent = checksSince(id, Date.now() - DAY);
     const events = eventsFor(id).slice(0, 20);
     return {
-      project: item, uptime: uptimeSummary(recent), timeline: recent.map(({ at, ok, ms }) => ({ at, ok, ms })), events,
+      project: projectView(item), renamedTo: null, uptime: uptimeSummary(recent), timeline: recent.map(({ at, ok, ms }) => ({ at, ok, ms })), events,
       latestCost: events.find((event) => event.event === 'report') ?? null, runs: runs[id], runsError: item.prUrl ? null : 'Not installed',
     };
   }
@@ -592,7 +600,7 @@ async function handle(method, path, query, body) {
     item.portability = 'auto';
     return { prUrl: item.prUrl, portability: 'auto', reachable: true };
   }
-  if (section === 'command') return proposalFor(body.text, { ...item, servers: billedServers(item) });
+  if (section === 'command') return proposalFor(body.text, projectView(item));
   if (section === 'explain') return { reply: 'In the real product the agent reads this failure\'s log and your repo, then explains the cause and the fix here. The demo has no model behind it.' };
   if (section === 'run') {
     if (!body.approved) fail(400, 'Action needs approval');

@@ -9,3 +9,7 @@ class RepoError(Exception):
 
 class AuthError(RepoError):
     pass
+
+
+class Unreachable(RepoError):
+    """Another service did not answer at all, so what was asked may or may not have happened there."""

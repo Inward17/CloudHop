@@ -34,7 +34,7 @@ BOTH = {'clouds': {'aws': AWS, 'gcp': GCP}, 'active': 'aws', 'previous': None, '
 def test_backend_gets_the_main_port_and_generated_compose_wires_data():
     assert [(service['name'], service['publicPort']) for service in app_services(MAP)] == [('app-api', 80), ('app-web', 8081)]
     compose = compose_for(MAP)
-    for expected in ['DATABASE_URL: postgres://app:${DB_PASSWORD}@db:5432/app', 'REDIS_URL', 'pg_isready', 'build: ./src/api', 'build: ./src/web']:
+    for expected in ['DATABASE_URL: postgresql://app:${DB_PASSWORD}@db:5432/app', 'REDIS_URL', 'pg_isready', 'build: ./src/api', 'build: ./src/web']:
         assert expected in compose
     assert 'IMAGE_PREFIX' not in compose, 'images are built on the VM, not pulled from a registry'
     # Only the HTTPS proxy publishes ports; apps are reached through it.
@@ -156,6 +156,12 @@ def test_cloud_input_rejects_anything_that_could_break_generated_files():
     assert not validate_cloud_input('aws', {'accountId': 123456789012, 'region': 'us-east-1'})
     assert not validate_cloud_input('gcp', {'projectId': '$(evil)', 'projectNumber': '1', 'region': 'us-central1'})
     assert not validate_cloud_input('azure', {})
+    for region in ('us-central1', 'us-central1-a', 'xx-nowhere-9', 'us-gov-west-1', 'cn-north-1'):
+        assert not validate_cloud_input('aws', {'accountId': '123456789012', 'region': region}), region
+    for region in ('us-east-1', 'us-central1-a', 'mars-west1'):
+        assert not validate_cloud_input('gcp', {'projectId': 'my-project', 'projectNumber': '123456', 'region': region}), region
+    for cloud, region in (('aws', 'ap-southeast-1'), ('aws', 'il-central-1'), ('gcp', 'northamerica-northeast1'), ('gcp', 'europe-west12')):
+        assert validate_cloud_input(cloud, {'accountId': '123456789012', 'projectId': 'my-project', 'projectNumber': '123456', 'region': region}), region
 
 
 def test_setup_files_are_filled_in_for_every_code_host_with_no_placeholders_left():
@@ -378,6 +384,14 @@ def test_the_aws_role_cannot_tag_other_servers_into_its_project_or_copy_their_di
     assert copies and all(f"'ec2:{action}'" in copies.group(1) for action in ('CreateSnapshot', 'ModifySnapshotAttribute', 'CreateImage'))
 
 
+def test_the_aws_role_can_let_go_of_its_own_address_so_destroy_finishes():
+    text = bootstrap_for('aws', 'me/app', {'accountId': '111122223333', 'region': 'us-east-1'}, trust_for('github', {'repo': 'me/app'}))
+    # AWS checks the server's network interface too, which has no tag, so this rule names only the address.
+    assert text.count('ec2:DisassociateAddress') == 1
+    assert re.search(r"- Effect: Deny\n\s+Action: ec2:DisassociateAddress\n\s+Resource: arn:aws:ec2:\*:\*:elastic-ip/\*\n\s+Condition:\n\s+StringNotEquals:\n"
+                     r"\s+'aws:ResourceTag/cloudhop-project': 'cloudhop-[\w-]+'\n", text)
+
+
 def test_ssh_cloud_secrets_go_into_the_protected_environment_on_github():
     from cloudhop.generate import ssh_setup
     from cloudhop.web import install_description
@@ -410,3 +424,12 @@ def test_moves_and_deploys_show_what_they_do_to_the_monthly_bill():
     assert proposal_for('switch to hostinger', {'clouds': clouds, 'active': 'aws', 'previous': None})['costChange'] is None
     assert proposal_for('deploy to aws', {'clouds': clouds, 'active': 'aws', 'previous': None})['costChange'] is None, 'redeploying changes nothing'
     assert 'costChange' not in proposal_for('check aws', {'clouds': clouds, 'active': 'aws', 'previous': None})
+
+
+@pytest.mark.parametrize('provider', ['github', 'gitlab'])
+def test_the_google_setup_always_says_which_audience_it_trusts(provider):
+    # Left out, an existing provider would keep the audience of a repo on another code host that had the same name.
+    script = bootstrap_for('gcp', 'acme/shop', {'projectId': 'my-project', 'region': 'us-central1'}, trust_for(provider, {'repo': 'acme/shop', 'defaultBranch': 'main'}))
+    assert '  --allowed-audiences "$AUDIENCE" ' in script
+    assert ('AUDIENCE="https://gitlab.com"' in script) is (provider == 'gitlab')
+    assert 'AUDIENCE="${AUDIENCE:-https://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/$POOL/providers/ci}"' in script

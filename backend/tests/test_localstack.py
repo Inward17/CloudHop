@@ -177,6 +177,15 @@ def test_deploy_creates_everything_ships_config_and_source_and_reports_live(worl
     assert 'not-a-real-secret' not in commands, 'app settings never appear in remote commands'
 
 
+def test_deploy_starts_a_server_that_was_stopped_by_hand(world):
+    env, work, name = world_env(world['stubs']), world['work'], world['name']
+    find = f"aws ec2 describe-instances --filters Name=tag:Name,Values={name}-vm Name=instance-state-name,Values=pending,running,stopped --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text"
+    server = ok(env, find, work).split()[0]
+    ok(env, f'aws ec2 stop-instances --instance-ids {server} && aws ec2 wait instance-stopped --instance-ids {server}', work)
+    ok(env, 'bash .cloudhop/run.sh deploy aws', work)
+    assert ok(env, find, work).split() == [server, 'running'], 'the same server runs again'
+
+
 def test_report_runs_without_the_paid_billing_apis_and_still_reports(world):
     count = len(reports)
     ok(world_env(world['stubs']), 'bash .cloudhop/run.sh report aws', world['work'])

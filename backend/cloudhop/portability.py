@@ -1,4 +1,5 @@
 """Answers "how hard is it to move this app to another cloud?" from the service map."""
+from .analyze import BUILT_IN
 
 DATASTORE_TIERS = {
     'postgres': ('auto', 'Managed on every major cloud; logical replication works'),
@@ -25,11 +26,13 @@ def portability_report(service_map):
     items = []
     for service in service_map['services']:
         name = f"{service['path']} ({service['runtime']})"
-        if service['runtime'] in ('node', 'python') or service['hasDockerfile']:
+        if service['runtime'] in BUILT_IN or service['hasDockerfile']:
             items.append({'name': name, 'tier': 'auto', 'why': 'Runs as a container, so it runs on any cloud', 'evidence': (service['evidence'] or [None])[0]})
         else:
             items.append({'name': name, 'tier': 'code', 'why': 'Add a Dockerfile so it can run anywhere', 'evidence': None})
     for store in service_map['datastores']:
+        if store['local']:
+            continue  # A development tool: the deployed app does not use it.
         tier, why = DATASTORE_TIERS[store['kind']]
         items.append({'name': store['kind'], 'tier': tier, 'why': why, 'evidence': store['evidence'][0]})
     for binding in service_map['bindings']:

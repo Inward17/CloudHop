@@ -17,7 +17,7 @@ router = APIRouter()
 # Logs: one timeline per project (or across all of them) from Cloudhop's own records.
 
 LOG_LEVEL = {
-    'switch_failed': 'error', 'destroyed': 'warn', 'paused': 'warn', 'report_token_rotated': 'warn',
+    'switch_failed': 'error', 'run_failed': 'error', 'destroyed': 'warn', 'paused': 'warn', 'report_token_rotated': 'warn',
     'deployed': 'ok', 'switched': 'ok', 'rolled_back': 'ok', 'moved': 'ok', 'verified': 'ok',
 }
 LOG_SOURCE = {
@@ -102,7 +102,8 @@ def logs(request: Request, session=Session):
         else:
             after, after_args = '1', []
         rows = db.all(f'SELECT r.id, r.at, r.event, r.data, p.id AS project_id, p.repo FROM reports r JOIN projects p ON p.id = r.project_id '
-                      f'WHERE {scope} AND {after} ORDER BY r.at DESC, r.id DESC LIMIT ?', *args, *after_args, LOG_BATCH)
+                      f"WHERE {scope} AND r.event NOT IN ('outage', 'recovered') AND {after} "  # The uptime lines above already tell this.
+                      f'ORDER BY r.at DESC, r.id DESC LIMIT ?', *args, *after_args, LOG_BATCH)
         for row in rows:
             entry = report_entry(row)
             if wanted(entry):

@@ -55,5 +55,6 @@ def fake_hosts():
 
 @pytest.fixture(autouse=True)
 def fresh_github_caches():
-    from cloudhop import github
+    from cloudhop import github, web
     github._manifests.clear()
+    web._answers.clear()

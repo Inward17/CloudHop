@@ -2,6 +2,7 @@
 record every call. Proves step order, secret handling and failure recovery without a cloud account."""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -23,8 +24,9 @@ LOG = 'echo "{name} $*" | tr \'\\r\\n\' \'  \' | tr -d \'\\\\\' >> "$STUB_DIR/lo
 STUBS = {
     'tofu': '''
 case "$*" in
+  *"output -raw instance_id"*) [ -z "${FAIL_LOOKUP:-}" ] || ! grep -q "$FAIL_LOOKUP" "$STUB_DIR/log" || exit 1; echo i-0abc ;;
+  *"state list"*) [ -n "${NO_SERVER:-}" ] || echo aws_instance.vm ;;
   *"output -raw public_ip"*) case "$*" in *infra/aws*) echo 203.0.113.10 ;; *) echo 203.0.113.20 ;; esac ;;
-  *"output -raw instance_id"*) echo i-0abc ;;
   *"output -raw data_bucket"*) echo cloudhop-data ;;
   *"output -raw db_password"*) echo test-db-password ;;
   *"output -raw zone"*) echo us-central1-a ;;
@@ -38,7 +40,10 @@ case "$*" in
   *"get-command-invocation"*"--query Status"*)
     if [ -n "${REMOTE_PENDING:-}" ]; then echo InProgress
     elif [ -n "${REMOTE_FAIL:-}" ] && grep -q -- "$REMOTE_FAIL" "$STUB_DIR/last-remote"; then echo Failed; else echo Success; fi ;;
-  *StandardOutputContent*) grep -q cpuLoadPercent "$STUB_DIR/last-remote" && echo '{"cpuLoadPercent":12.5,"memoryPercent":40,"diskPercent":20}' ;;
+  *StandardOutputContent*) grep -q moved: "$STUB_DIR/last-remote" && echo "${APP_STATE:-running}"
+    grep -q 'echo kept' "$STUB_DIR/last-remote" && echo "${KEPT_RELEASE:-}"
+    grep -q cpuLoadPercent "$STUB_DIR/last-remote" && echo '{"cpuLoadPercent":12.5,"memoryPercent":40,"diskPercent":20}'
+    echo ;;  # The real AWS CLI prints a blank line after the output.
   *StandardErrorContent*) echo "remote command failed" ;;
   *"ce get-cost-and-usage"*) echo '{"Amount": "4.20", "Unit": "USD"}' ;;
   *"billing get-credits"*) echo '[{"amount":"100.00","ends":1}]' ;;
@@ -53,7 +58,9 @@ exit 0
 case "$*" in
   *"compute ssh"*)
     if [ -n "${REMOTE_FAIL:-}" ] && printf '%s' "$*" | grep -q -- "$REMOTE_FAIL"; then exit 1; fi
-    case "$*" in *cpuLoadPercent*) echo '{"cpuLoadPercent":5,"memoryPercent":30,"diskPercent":10}' ;; esac ;;
+    case "$*" in *moved:*) echo "${APP_STATE_GCP:-empty}" ;; *cpuLoadPercent*) echo '{"cpuLoadPercent":5,"memoryPercent":30,"diskPercent":10}' ;; esac ;;
+  *"instances describe"*) [ "${GCP_STATUS:-}" != error ] || exit 1
+    if grep -q "instances describe.*instances describe" <<<"$(tr '\n' ' ' < "$STUB_DIR/log")"; then echo "${GCP_STATUS_NEXT:-${GCP_STATUS:-RUNNING}}"; else echo "${GCP_STATUS:-RUNNING}"; fi ;;
   *"auth print-access-token"*) echo gcp-access-token ;;
 esac
 exit 0
@@ -61,11 +68,14 @@ exit 0
     'curl': '''
 if printf '%s ' "$@" | grep -q 'http_code'; then
   url="${!#}"
+  if printf '%s ' "$@" | grep -q '"event":"started"'; then printf '%s\n%s' "${STARTED_ANSWER:-}" "${STARTED_CODE:-200}"; exit 0; fi
   if [ -n "${HEALTH_FAIL:-}" ] && [[ "$url" == *"$HEALTH_FAIL"* ]]; then echo "${HEALTH_CODE:-503}"; else echo 200; fi
   exit 0
 fi
 if printf '%s ' "$@" | grep -q testIamPermissions; then echo '{"permissions":["compute.instances.create","compute.instances.delete"]}'; exit 0; fi
 while [ $# -gt 0 ]; do [ "$1" = -d ] && printf "%s" "$2" | tr -d "\\r\\n" >> "$STUB_DIR/reports" && echo >> "$STUB_DIR/reports"; shift; done
+[ -z "${REPORT_FAIL:-}" ] || exit 22
+printf '%s' "${REPORT_ANSWER:-}"
 exit 0
 ''',
 }
@@ -293,7 +303,7 @@ def test_ci_sh_turns_a_non_github_ci_token_into_cloud_access_then_runs_the_actio
 def start_then_kill(case, kill_group):
     """Runs a switch and stops it during the database copy: by a stop signal, or killed outright as a CI does."""
     (case / 'stubs/aws').write_text((case / 'stubs/aws').read_text().replace('case "$*" in', 'case "$*" in\n  *send-command*pg_dump*) touch "$STUB_DIR/copying"; /bin/sleep 3; echo cmd-1 ;;', 1), newline='\n')
-    env = {**os.environ, 'PATH': os.pathsep.join([str(case / 'stubs'), PATH]), 'STUB_DIR': str(case), 'CLOUDHOP_RUN_ID': 'run-7', 'GITHUB_RUN_ID': '', 'GITHUB_SHA': ''}
+    env = {**os.environ, 'PATH': os.pathsep.join([str(case / 'stubs'), PATH]), 'STUB_DIR': str(case), 'CLOUDHOP_REPORT_TOKEN': 'report-token', 'CLOUDHOP_RUN_ID': 'run-7', 'GITHUB_RUN_ID': '', 'GITHUB_SHA': ''}
     process = subprocess.Popen([BASH, '.cloudhop/run.sh', 'switch', 'gcp', 'aws', 'req1'], cwd=case / 'repo', env=env, start_new_session=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.time() + 30
@@ -372,3 +382,224 @@ def test_a_running_server_is_never_replaced_by_a_newer_image():
     # Its disk holds the database. Both providers replace the server when these change.
     assert 'ignore_changes = [ami, user_data]' in (TEMPLATE_DIR / 'aws.tf').read_text(encoding='utf-8')
     assert 'ignore_changes = [boot_disk[0].initialize_params[0].image, metadata_startup_script]' in (TEMPLATE_DIR / 'gcp.tf').read_text(encoding='utf-8')
+
+
+def test_a_server_stopped_by_hand_is_started_again(setup):
+    aws = (TEMPLATE_DIR / 'aws.tf').read_text(encoding='utf-8')
+    assert re.search(r'resource "aws_ec2_instance_state" "vm" \{\n\s+instance_id = aws_instance\.vm\.id\n\s+state\s+= "running"\n\}', aws)
+    stopped = run(setup(), 'run.sh', ['deploy', 'gcp'], GCP_STATUS='TERMINATED')
+    assert stopped['status'] == 0, stopped['output']
+    start = at(stopped['log'], ['gcloud compute instances start', '-vm --zone us-central1-a --project acme-shop'], at(stopped['log'], ['tofu', 'infra/gcp', 'apply']))
+    at(stopped['log'], ['gcloud compute ssh', 'test -f /opt/cloudhop/ready'], start)
+    running = run(setup(), 'run.sh', ['deploy', 'gcp'])
+    assert running['status'] == 0 and not any('instances start' in line for line in running['log'])
+    paused = run(setup(), 'run.sh', ['deploy', 'gcp'], GCP_STATUS='SUSPENDED')
+    assert paused['status'] == 0 and at(paused['log'], ['gcloud compute instances resume'])
+    stopping = run(setup(), 'run.sh', ['deploy', 'gcp'], GCP_STATUS='STOPPING', GCP_STATUS_NEXT='TERMINATED')
+    assert stopping['status'] == 0 and at(stopping['log'], ['gcloud compute instances start'])
+    unknown = run(setup(), 'run.sh', ['deploy', 'gcp'], GCP_STATUS='error')
+    assert unknown['status'] != 0 and 'Could not look up the server on GCP' in unknown['output']
+
+
+@pytest.mark.parametrize('shown, upgrades', [
+    ('github.com/docker/buildx 0.12.2-m.2 e9943654268c252e90db95362d82b047b5b1c66d', True),  # Amazon Linux
+    ('github.com/docker/buildx v0.12.1 30feaa1a915b869ebc2eea6328624b49facd4bfb', True),
+    ('github.com/docker/buildx v0.17.0 abc1.2', False),
+    ('github.com/docker/buildx 0.39.1 abc', False),
+    ('', False),
+])
+def test_an_old_image_builder_is_replaced_however_its_version_is_written(tmp_path, shown, upgrades):
+    text = (TEMPLATE_DIR / 'run.sh').read_text(encoding='utf-8')
+    script = re.search(r"^NEW_BUILDER='(.*?)'$", text, re.S | re.M).group(1)
+    # Only the decision runs here: the download is a stand-in that says it was asked for, then stops.
+    stubs = f"docker() {{ echo '{shown}'; }}; uname() {{ echo x86_64; }}; curl() {{ echo upgrade; return 1; }}\n"
+    result = subprocess.run([BASH, '-c', stubs + script], cwd=tmp_path, capture_output=True, text=True)
+    assert ('upgrade' in result.stdout) is upgrades, result.stdout + result.stderr
+
+
+def test_a_result_cloudhop_did_not_record_fails_the_run(setup):
+    lost = run(setup(), 'run.sh', ['switch', 'gcp', 'aws', 'req1'], REPORT_FAIL='1')
+    assert lost['status'] != 0 and 'did not record it' in lost['output'], lost['output']
+    refused = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], REPORT_ANSWER='{"ok":true,"applied":false,"reason":"A newer action was approved."}')
+    assert refused['status'] != 0 and 'A newer action was approved.' in refused['output']
+    assert [report['event'] for report in refused['reports']] == ['deployed'], 'the app runs, so no failure is reported on top'
+    again = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], REPORT_ANSWER='{"ok":true,"applied":false,"current":true,"reason":"This run already reported."}')
+    assert again['status'] == 0, 'the same report twice is no error'
+    by_hand = run(setup(), 'run.sh', ['deploy', 'aws'], REPORT_ANSWER='{"ok":true,"applied":false,"reason":"No approved run matches this report."}')
+    assert by_hand['status'] == 0 and 'not started from Cloudhop' in by_hand['output']
+
+
+def test_nothing_changes_without_a_working_report_token(setup):
+    missing = run(setup(), 'run.sh', ['switch', 'gcp', 'aws', 'req1'], CLOUDHOP_REPORT_TOKEN='')
+    assert missing['status'] != 0 and 'CLOUDHOP_REPORT_TOKEN secret is missing' in missing['output']
+    assert missing['log'] == []
+    refused = run(setup(), 'run.sh', ['switch', 'gcp', 'aws', 'req1'], STARTED_CODE='401')
+    assert refused['status'] != 0 and 'refused CLOUDHOP_REPORT_TOKEN' in refused['output']
+    assert not any('tofu' in line or 'ssm' in line for line in refused['log'])
+    unreachable = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], STARTED_CODE='000')
+    assert unreachable['status'] == 0, 'Cloudhop being down for a moment does not stop a deploy'
+    # The health path is unknown then, so a 404 at "/" is an app that runs. A 5xx still is not.
+    for code, works in (('404', True), ('502', False)):
+        result = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], STARTED_CODE='000', HEALTH_FAIL='203-0-113-10', HEALTH_CODE=code)
+        assert (result['status'] == 0) is works, result['output']
+
+
+def test_a_switch_that_already_happened_only_updates_cloudhops_record(setup):
+    done = run(setup(), 'run.sh', ['switch', 'gcp', 'aws', 'req2'], APP_STATE='moved:gcp stopped', APP_STATE_GCP='running')
+    assert done['status'] == 0, done['output']
+    assert not any('pg_dump' in line or 'compose stop' in line or 'apply' in line for line in done['log']), 'the old database copy stays where it is'
+    assert [(report['event'], report['cloud'], report['from'], report['requestId']) for report in done['reports']] == [('switched', 'gcp', 'aws', 'req2')]
+    elsewhere = run(setup(), 'run.sh', ['switch', 'gcp', 'aws', 'req2'], APP_STATE='moved:hetzner stopped')
+    assert elsewhere['status'] != 0 and 'already moved from aws to hetzner' in elsewhere['output']
+    stopped = run(setup(), 'run.sh', ['switch', 'gcp', 'aws', 'req2'], APP_STATE='stopped')
+    assert stopped['status'] != 0 and 'may be an old copy' in stopped['output']
+    for result in (elsewhere, stopped):
+        assert not any('pg_dump' in line or 'compose stop' in line for line in result['log'])
+        assert [report['event'] for report in result['reports']] == ['run_failed']
+
+
+def test_a_deploy_does_not_wake_the_old_copy_after_a_move(setup):
+    def deploy(case=None, **extra):
+        return run(case or setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], APP_STATE='moved:gcp stopped', **extra)
+
+    def started(result):
+        return any('docker compose up' in line for line in result['log'])
+    # Running or not, answering or not: the server with the app has the newer data.
+    for extra in ({'APP_STATE_GCP': 'running'}, {'APP_STATE_GCP': 'running', 'HEALTH_FAIL': '203-0-113-20'}, {'APP_STATE_GCP': 'stopped'}):
+        result = deploy(**extra)
+        assert result['status'] != 0 and 'moved from aws to gcp and lives there now' in result['output'], result['output']
+        assert not started(result)
+    unsure = deploy(REMOTE_FAIL='moved:')
+    assert unsure['status'] != 0 and 'Could not read the server on aws' in unsure['output'] and not started(unsure)
+    for extra in ({}, {'NO_SERVER': '1'}):
+        gone = deploy(**extra)
+        assert gone['status'] == 0 and started(gone), 'the app is not on the other cloud any more, so this one is used again'
+
+
+def test_a_move_to_a_cloud_nobody_can_check_stops_a_deploy_until_the_user_says_it_is_gone(setup):
+    case = setup()
+    gcloud = case / 'stubs/gcloud'
+    gcloud.write_text(gcloud.read_text().replace('case "$*" in', 'case "$*" in\n  *"compute ssh"*) exit 1 ;;', 1), newline='\n')
+    args = ['deploy', 'aws', '', 'req1']
+    unknown = run(case, 'run.sh', args, APP_STATE='moved:gcp stopped')
+    assert unknown['status'] != 0 and 'could not be checked' in unknown['output'] and 'remove it from "clouds"' in unknown['output'], unknown['output']
+    assert not any('docker compose up' in line for line in unknown['log'])
+    path = case / 'repo/.cloudhop/config.json'
+    config = json.loads(path.read_text())
+    del config['clouds']['gcp']
+    path.write_text(json.dumps(config))
+    assert run(case, 'run.sh', args, APP_STATE='moved:gcp stopped')['status'] == 0
+
+
+def test_a_move_is_only_recorded_again_where_the_app_really_is(setup):
+    args = ['switch', 'gcp', 'aws', 'req2']
+    for extra in ({}, {'NO_SERVER': '1'}):
+        gone = run(setup(), 'run.sh', args, APP_STATE='moved:gcp stopped', **extra)
+        assert gone['status'] != 0 and 'no longer on gcp' in gone['output'] and 'deploy on aws' in gone['output'], gone['output']
+        assert [report['event'] for report in gone['reports']] == ['run_failed']
+    # It lives there but is down: the record is put right, so the user can deploy there, and the run says what is wrong.
+    down = run(setup(), 'run.sh', args, APP_STATE='moved:gcp stopped', APP_STATE_GCP='stopped', HEALTH_FAIL='203-0-113-20')
+    assert down['status'] != 0 and 'Deploy on gcp to start it' in down['output'], down['output']
+    assert [(report['event'], report.get('url')) for report in down['reports']] == [('switched', 'https://203-0-113-20.sslip.io')]
+
+
+@pytest.mark.parametrize('action, source, cloud', [('switch', 'aws', 'gcp'), ('rollback', 'gcp', 'aws')])
+def test_a_lookup_that_fails_during_a_switch_never_starts_the_old_app_while_the_switch_goes_on(setup, action, source, cloud):
+    # From the moment the old app is told to stop, every lookup of the server's id fails.
+    result = run(setup(), 'run.sh', [action, cloud, source], FAIL_LOOKUP='xargs -r docker compose stop')
+    assert result['status'] == 0, result['output']
+    assert 'did not finish' not in result['output']
+    assert [report['event'] for report in result['reports']] == [{'switch': 'switched', 'rollback': 'rolled_back'}[action]]
+    early = run(setup(), 'run.sh', [action, cloud, source], FAIL_LOOKUP='.')
+    assert early['status'] != 0 and not any('compose stop' in line for line in early['log']), 'one that fails before changes nothing'
+
+
+def test_a_failure_inside_a_command_substitution_puts_the_app_back_once(tmp_path):
+    script = (TEMPLATE_DIR / 'run.sh').read_text(encoding='utf-8')
+    options = '\n'.join(re.findall(r'^(?:set|shopt) -.*$', script, re.M)[:2])
+    trap = next(line.strip() for line in script.splitlines() if line.strip().startswith('trap ') and 'BASHPID' in line)
+    body = options + '\nput_back() { trap - ERR; echo "put back" >&2; }\n' + trap + '\nlook() { false; echo half; }\nvalue="$(look)"\necho "went on with $value"\n'
+    (tmp_path / 't.sh').write_text(body, newline='\n')
+    result = subprocess.run([BASH, 't.sh'], cwd=tmp_path, capture_output=True, text=True)
+    assert (result.returncode, result.stdout, result.stderr.count('put back')) == (1, '', 1), result.stdout + result.stderr
+
+
+def test_a_switch_leaves_a_note_on_the_old_server(setup):
+    result = run(setup(), 'run.sh', ['switch', 'gcp', 'aws', 'req1'])
+    assert result['status'] == 0, result['output']
+    note = at(result['log'], ['ssm send-command', 'echo gcp > /opt/cloudhop/moved'])
+    assert note > at(result['log'], ['curl', 'http_code', '203-0-113-20'])
+
+
+def test_a_failed_deploy_brings_the_running_version_back_and_says_so(setup):
+    result = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], KEPT_RELEASE='kept', HEALTH_FAIL='203-0-113-10', HEALTH_CODE='404')
+    assert result['status'] != 0
+    assert 'last answer: 404' in result['output'] and 'set the health path' in result['output']
+    started = at(result['log'], ['ssm send-command', 'docker compose up -d'])
+    at(result['log'], ['ssm send-command', 'cp -p previous/compose.yml'], started + 1)
+    assert [(report['event'], report['action'], report['restored'], report['requestId']) for report in result['reports']] == [('run_failed', 'deploy', True, 'req1')]
+    first = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], HEALTH_FAIL='203-0-113-10')
+    assert first['reports'][-1]['restored'] is False and not any('previous/compose.yml .' in line for line in first['log']), 'a first deploy has nothing to go back to'
+
+
+def test_the_health_path_from_cloudhop_is_the_one_checked(setup):
+    result = run(setup(), 'run.sh', ['deploy', 'aws', '', 'req1'], STARTED_ANSWER='{"ok":true,"healthPath":"/api/health"}')
+    assert result['status'] == 0, result['output']
+    at(result['log'], ['curl', 'http_code', 'sslip.io/api/health'])
+
+
+def test_settings_cloudhop_owns_are_left_out_of_the_env_file(setup):
+    case = setup()
+    text = 'A=1\nDB_PASSWORD="two\nlines"\nexport SITE_HOST=x.example.com\nB=2'
+    functions = (case / 'repo/.cloudhop/run.sh').read_text()
+    body = functions[functions.index('app_env() {'):]
+    body = body[:body.index('\n}\n') + 3]
+    result = subprocess.run([BASH, '-c', body + 'app_env'], env={**os.environ, 'CLOUDHOP_ENV': text}, capture_output=True, text=True)
+    assert result.stdout.splitlines() == ["A='1'", "B='2'"]
+    assert 'DB_PASSWORD' in result.stderr and 'SITE_HOST' in result.stderr and 'two' not in result.stderr
+
+
+def test_waiting_for_another_command_on_the_server_has_an_end(setup):
+    result = run(setup(), 'run.sh', ['switch', 'gcp', 'aws'])
+    locks = [line for line in result['log'] if 'flock' in line]
+    assert len(locks) >= 2 and all('flock -w 300 9' in line for line in locks)
+
+
+DOCKER = bool(shutil.which('docker')) and subprocess.run(['docker', 'info'], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not DOCKER, reason='needs a running Docker')
+def test_redis_data_moves_into_the_named_volume_once(tmp_path):
+    """Servers set up before the "redis" volume kept the data in an unnamed one, which Compose leaves behind."""
+    keep = re.search(r"^KEEP_REDIS='(.*?)'$", (TEMPLATE_DIR / 'run.sh').read_text(encoding='utf-8'), re.S | re.M).group(1)
+    project = f'cloudhop-test-{os.getpid()}'
+    env = {**os.environ, 'COMPOSE_PROJECT_NAME': project, 'MSYS_NO_PATHCONV': '1'}
+    before = 'services: {redis: {image: "redis:7"}}'
+    after = 'services: {redis: {image: "redis:7", volumes: ["redis:/data"]}}\nvolumes: {redis: }'
+
+    def start(compose):
+        (tmp_path / 'compose.yml').write_text(compose)
+        result = subprocess.run([BASH, '-c', f'{keep}\ndocker compose up -d --wait'], cwd=tmp_path, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+
+    def redis(*command):
+        return subprocess.run(['docker', 'compose', 'exec', '-T', 'redis', 'redis-cli', *command], cwd=tmp_path, env=env, capture_output=True, text=True).stdout.strip()
+
+    def volumes():
+        name = subprocess.run(['docker', 'compose', 'ps', '-q', 'redis'], cwd=tmp_path, env=env, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(['docker', 'inspect', '-f', '{{range .Mounts}}{{.Name}}{{end}}', name], capture_output=True, text=True).stdout.strip()
+    unnamed = ''
+    try:
+        start(before)
+        unnamed = volumes()
+        redis('set', 'visits', '41')
+        start(after)
+        assert redis('get', 'visits') == '41'
+        assert volumes() == f'{project}_redis'
+        redis('set', 'visits', '42')
+        start(after)
+        assert redis('get', 'visits') == '42', 'an older copy never comes back'
+    finally:
+        subprocess.run(['docker', 'compose', 'down', '-v'], cwd=tmp_path, env=env, capture_output=True)
+        if unnamed:
+            subprocess.run(['docker', 'volume', 'rm', unnamed], capture_output=True)

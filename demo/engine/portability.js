@@ -1,4 +1,5 @@
 // Answers "how hard is it to move this app to another cloud?" from the service map.
+import { BUILT_IN } from './analyze.js';
 
 const DATASTORE_TIERS = {
   postgres: ['auto', 'Managed on every major cloud; logical replication works'],
@@ -23,12 +24,13 @@ const SEVERITY = ['auto', 'code', 'redesign', 'blocked'];
 export function portabilityReport(map) {
   const items = [];
   for (const service of map.services) {
-    const buildable = service.runtime === 'node' || service.runtime === 'python' || service.hasDockerfile;
+    const buildable = BUILT_IN.includes(service.runtime) || service.hasDockerfile;
     items.push(buildable
       ? { name: `${service.path} (${service.runtime})`, tier: 'auto', why: 'Runs as a container, so it runs on any cloud', evidence: service.evidence[0] ?? null }
       : { name: `${service.path} (${service.runtime})`, tier: 'code', why: 'Add a Dockerfile so it can run anywhere', evidence: null });
   }
   for (const store of map.datastores) {
+    if (store.local) continue; // A development tool: the deployed app does not use it.
     const [tier, why] = DATASTORE_TIERS[store.kind];
     items.push({ name: store.kind, tier, why, evidence: store.evidence[0] });
   }

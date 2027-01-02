@@ -17,7 +17,8 @@ provider "google" {
 }
 
 locals {
-  zone = "${var.region}-a"
+  # Every region has a zone "a" except these two. A region keeps its zone for good: changing it would replace the server.
+  zone = "${var.region}-${contains(["europe-west1", "us-east1"], var.region) ? "b" : "a"}"
   # The setup file names these after the project slug (var.name without "cloudhop-").
   slug   = trimprefix(var.name, "cloudhop-")
   deploy = "ch-${local.slug}@${var.project}.iam.gserviceaccount.com"

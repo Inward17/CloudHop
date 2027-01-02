@@ -1,5 +1,6 @@
 """Input nobody planned for: malformed requests, odd repos and odd answers from other services. Each one must get a
 clear answer and leave nothing behind that breaks later requests."""
+import asyncio
 import json
 
 import httpx
@@ -8,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from cloudhop import db, net, oplog
 from cloudhop.analyze import analyze_files
-from cloudhop.errors import RepoError
+from cloudhop.errors import RepoError, Unreachable
 from cloudhop.intent import proposal_for
 from cloudhop.main import app
 from cloudhop.store import report_data, strict_json
@@ -222,3 +223,14 @@ def test_the_guard_passes_clear_errors_through():
     assert caught.value is clear
     with pytest.raises(OSError):
         asyncio.run(net.guard('X')(_raise)(OSError('network')))
+
+
+@pytest.mark.parametrize('error, may_have_worked', [(httpx.TooManyRedirects, False), (httpx.DecodingError, True), (httpx.ConnectError, True)])
+def test_an_unusable_answer_is_told_apart_from_no_answer(error, may_have_worked):
+    @net.guard('GitHub')
+    async def ask():
+        raise error('x')
+    with pytest.raises(RepoError) as caught:
+        asyncio.run(ask())
+    assert isinstance(caught.value, Unreachable) is may_have_worked, 'callers never repeat a request that may have worked'
+    assert ('not answering' in str(caught.value)) is (error is httpx.ConnectError)

@@ -10,11 +10,11 @@ from ..auth import _origin as auth_origin, user_allowed
 from ..errors import RepoError
 from .. import hosting
 from ..intent import proposal_for
-from ..store import public_project, sha256, strict_json, uptime_summary
+from ..store import sha256, strict_json, uptime_summary
 from ..timeutil import now_ms
 from .logs import report_entry
 from .moves import make_move_plan, move_summary
-from .projects import billed_servers
+from .projects import project_view
 from .signin import MCP_TOKEN_PREFIX
 from ..web import DAY, env, get_row
 
@@ -38,7 +38,7 @@ async def tool_get_project(user, project_id):
     row = mcp_project(user, project_id)
     checks = db.all('SELECT at, ok, status, ms FROM checks WHERE project_id = ? AND at > ? ORDER BY at', row['id'], now_ms() - DAY)
     move = db.one('SELECT * FROM moves WHERE project_id = ? ORDER BY created_at DESC LIMIT 1', row['id'])
-    project = public_project(row)
+    project = project_view(row)
     current = (project['hosting'] or {}).get('current') or {}
     return {
         'id': project['id'], 'repo': project['repo'], 'kind': project['kind'], 'runsOn': project['active'], 'previous': project['previous'],
@@ -67,7 +67,7 @@ async def tool_propose_action(user, project_id, request):
     """Turns a request into the same proposal the dashboard shows. Nothing runs: the link opens it for approval."""
     row = mcp_project(user, project_id)
     # Same inputs as the dashboard's command route, so the cost estimate counts every billed server.
-    proposal = proposal_for(request, {**public_project(row), 'servers': billed_servers(row)})
+    proposal = proposal_for(request, project_view(row))
     if proposal.get('reply'):
         return {'proposed': False, 'reply': proposal['reply']}
     # The link carries the short command this proposal stands for ("switch to gcp"), not the request, which can be long
