@@ -424,3 +424,12 @@ def test_moves_and_deploys_show_what_they_do_to_the_monthly_bill():
     assert proposal_for('switch to hostinger', {'clouds': clouds, 'active': 'aws', 'previous': None})['costChange'] is None
     assert proposal_for('deploy to aws', {'clouds': clouds, 'active': 'aws', 'previous': None})['costChange'] is None, 'redeploying changes nothing'
     assert 'costChange' not in proposal_for('check aws', {'clouds': clouds, 'active': 'aws', 'previous': None})
+
+
+@pytest.mark.parametrize('provider', ['github', 'gitlab'])
+def test_the_google_setup_always_says_which_audience_it_trusts(provider):
+    # Left out, an existing provider would keep the audience of a repo on another code host that had the same name.
+    script = bootstrap_for('gcp', 'acme/shop', {'projectId': 'my-project', 'region': 'us-central1'}, trust_for(provider, {'repo': 'acme/shop', 'defaultBranch': 'main'}))
+    assert '  --allowed-audiences "$AUDIENCE" ' in script
+    assert ('AUDIENCE="https://gitlab.com"' in script) is (provider == 'gitlab')
+    assert 'AUDIENCE="${AUDIENCE:-https://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/$POOL/providers/ci}"' in script

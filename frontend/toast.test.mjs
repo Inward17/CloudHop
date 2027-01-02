@@ -52,3 +52,28 @@ open = null;
 showToast(null);
 assert.equal(toast.hidden, true);
 console.log('toast tests passed');
+
+// A dialog that closes by Esc, Cancel or Close gives the note back to the page.
+const giveBack = app.match(/document\.addEventListener\('close', [\s\S]*?, true\);/);
+assert.ok(giveBack, 'the close listener was not found in app.js');
+let onClose;
+vm.runInNewContext(giveBack[0], { ...context, document: { ...context.document, addEventListener: (name, run) => { onClose = run; } } });
+const before = page.appended;
+onClose({ target: { contains: () => false } });
+assert.equal(page.appended, before, 'a dialog without the note changes nothing');
+onClose({ target: { contains: (item) => item === toast } });
+assert.equal(page.appended, before + 1);
+
+// Redrawing a page keeps the focus on the same one of several buttons that read the same.
+const keep = app.match(/function keepFocus\([\s\S]*?\r?\n\}/);
+assert.ok(keep, 'keepFocus not found in app.js');
+const buttons = (...names) => names.map((name) => ({ textContent: name, tagName: 'BUTTON', focus() { focused = this; } }));
+let focused = null;
+const box = { nodes: buttons('Remove', 'Remove', 'Add'), querySelectorAll() { return this.nodes; }, contains() { return true; } };
+const focusPage = { activeElement: box.nodes[1] };
+const keepFocus = vm.runInNewContext(`${keep[0]}\nkeepFocus`, { document: focusPage });
+keepFocus(box, () => { box.nodes = buttons('New', 'Remove', 'Remove', 'Add'); });
+assert.equal(focused, box.nodes[2], 'the second Remove, not the first');
+focusPage.activeElement = focused;
+keepFocus(box, () => { box.nodes = buttons('New', 'Remove', 'Add'); });
+assert.equal(focused, box.nodes[1], 'the one that is left');

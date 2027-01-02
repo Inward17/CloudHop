@@ -224,6 +224,9 @@ function showToast(message, kind = 'error') {
   if (message && !error) toastTimer = setTimeout(() => { toast.hidden = true; }, 7000);
 }
 
+// A dialog that closes, however it does, gives the note back to the page, or an error would vanish unread.
+document.addEventListener('close', (event) => { if (event.target.contains(toast)) document.body.append(toast); }, true);
+
 // Same-origin calls: the HttpOnly session cookie goes along automatically and scripts never see it.
 async function api(path, options = {}) {
   const response = await fetch(`/api${path}`, {
@@ -724,6 +727,10 @@ function accountsTable(accounts, openAdd) {
     el('tbody', {}, ...accounts.map((account) => {
       const remove = el('button', { className: 'plain small', ariaLabel: `Remove ${account.label}`, title: 'Remove' }, icon('trash', 15));
       remove.onclick = action(remove, async () => {
+        // Cloudhop reads the repo and starts runs with a code host's account, so the server keeps it while a project needs it.
+        if (CODE_KINDS.includes(account.kind) && account.usedBy?.length) {
+          return showToast(`${account.usedBy.join(', ')} ${account.usedBy.length === 1 ? 'deploys' : 'deploy'} with this account. Remove ${account.usedBy.length === 1 ? 'that project' : 'those projects'} from Cloudhop first, in Settings.`);
+        }
         // A cloud deploys without the saved account. A site can no longer be managed without its own.
         const sites = CLOUDS.includes(account.kind) ? [] : account.usedBy ?? [];
         const message = sites.length ? `${sites.join(', ')} ${sites.length === 1 ? 'uses' : 'use'} this account. Without it Cloudhop can no longer pause or move ${sites.length === 1 ? 'it' : 'them'}. The sites themselves stay up.`
@@ -1537,9 +1544,12 @@ function keepFocus(box, draw) {
   const places = (node) => [...node.querySelectorAll('h1, a, button, input')];
   const held = box.contains(document.activeElement) ? document.activeElement : null;
   const index = places(box).indexOf(held);
+  // Several buttons can read the same, so it is the second "Remove" that gets the focus again, not the first.
+  const same = (nodes) => nodes.filter((node) => node.textContent === held.textContent && node.tagName === held.tagName);
+  const nth = held ? same(places(box)).indexOf(held) : -1;
   const after = places(draw() ?? box);
   if (!held) return;
-  const target = after.find((node) => node.textContent === held.textContent && node.tagName === held.tagName) ?? after[index];
+  const target = same(after)[nth] ?? same(after)[0] ?? after[index];
   if (target?.tagName === 'H1') target.tabIndex = -1;
   target?.focus({ preventScroll: true });
 }
@@ -1552,10 +1562,21 @@ async function renderOverview(data) {
   // What the header shows. It is redrawn only when that changes, such as after a switch.
   const headKey = (item) => JSON.stringify([item.active, item.url, item.move, item.prUrl, Object.keys(item.clouds)]);
   // The server answered with the last known runs and is fetching new ones: ask again soon, if the page is still open.
-  const again = (answer) => { if (answer.renewing) setTimeout(() => { if (live.isConnected && !document.hidden) refresh(); }, 2000); };
+  // One follow-up at a time: the poll, a tab coming back and a started action refresh too, and each can get that answer.
+  let soon;
+  const again = (answer) => {
+    clearTimeout(soon);
+    if (answer.renewing) soon = setTimeout(() => { if (live.isConnected && !document.hidden) refresh(); }, 2000);
+  };
+  // Refreshes can overlap. An answer to an older question never replaces a newer one on screen.
+  let asked = 0;
+  let drawn = 0;
   const refresh = async () => {
+    const mine = ++asked;
     try {
       const fresh = await api(`/projects/${project.id}/status`);
+      if (mine < drawn) return;
+      drawn = mine;
       again(fresh);
       keepFocus(live, () => live.replaceChildren(...healthCards(fresh)));
       if (headKey(fresh.project) !== headKey(shown)) {
@@ -2629,7 +2650,11 @@ async function route() {
         await propose(projectsCache.find((project) => project.id === parts[1]) ?? { id: parts[1] }, ask.slice(0, 200), undefined, undefined, true);
       }
     }
-    else if (!parts[0]) await renderHome(query === 'welcome');
+    // The homepage's buttons lead to #/signin, also for someone who is signed in already.
+    else if (['', 'signin', 'denied'].includes(parts[0])) {
+      if (parts[0]) history.replaceState(null, '', '#/');
+      await renderHome(query === 'welcome');
+    }
     else {
       currentProject = null;
       setPage('', el('div', { className: 'empty' }, el('h1', {}, 'There is no page here'), text('p', 'The link may be old or mistyped.', 'muted'), el('a', { href: '#/' }, 'Go to Home')));

@@ -33,11 +33,11 @@ changed();
 assert.equal(asked, 2, 'a page the user left must not ask');
 
 // The server may answer with the last known runs and say newer ones are on their way: the page asks again 2 seconds later, once.
-const again = app.match(/ {2}const again = .*\r?\n/);
+const again = app.match(/ {2}let soon;\r?\n {2}const again = [\s\S]*?\r?\n {2}\};\r?\n/);
 assert.ok(again && /\n {2}again\(data\);/.test(app) && /\n {6}again\(fresh\);/.test(app), 'the first page and every refresh must ask again');
 const waits = [];
 const live = { isConnected: true };
-const ask = vm.runInNewContext(`${again[0]}\nagain`, { document: page, live, refresh() { asked += 1; }, setTimeout(run, ms) { waits.push([run, ms]); } });
+const ask = vm.runInNewContext(`${again[0]}\nagain`, { document: page, live, refresh() { asked += 1; }, setTimeout(run, ms) { waits.push([run, ms]); }, clearTimeout() {} });
 ask({ renewing: false });
 ask({});
 assert.equal(waits.length, 0, 'nothing newer is coming');
@@ -49,3 +49,30 @@ live.isConnected = false;
 waits[0][0]();
 assert.equal(asked, 3, 'a page the user left must not ask');
 console.log('poll tests passed');
+
+// The overview asks again soon while the server renews its run list: one follow-up at a time, however many refreshes
+// got that answer, and an older answer that arrives late never replaces a newer one.
+const overview = app.match(/async function renderOverview\(data\) \{[\s\S]*?\r?\n\}/);
+assert.ok(overview, 'renderOverview not found in app.js');
+const pending = [];
+const followUps = new Map();
+const cards = [];
+let poll;
+let followUpId = 0;
+const project = { id: 'p1', clouds: {} };
+const state = {
+  project, el: () => ({ isConnected: true, replaceChildren: (...items) => cards.push(...items) }), healthCards: (data) => [data.n],
+  projectHeader: () => [{}], keepFocus: (_box, draw) => draw(), setPage() {}, askCard() {}, showToast() {}, projectsCache: [], document: { hidden: false },
+  startPoll: (refresh) => { poll = refresh; }, api: () => new Promise((resolve) => pending.push(resolve)),
+  setTimeout: (run) => { followUps.set(++followUpId, run); return followUpId; }, clearTimeout: (id) => followUps.delete(id),
+};
+await vm.runInNewContext(`${overview[0]}\nrenderOverview`, state)({ project, renewing: true });
+const rounds = [poll(), poll(), poll()];
+for (const n of [3, 1, 2]) {
+  await new Promise((resolve) => setImmediate(resolve)); // Each answer arrives on its own.
+  pending[n - 1]({ project, n, renewing: true });
+}
+await Promise.all(rounds);
+assert.equal(followUps.size, 1, 'one follow-up, not one for each refresh');
+assert.deepEqual(cards, [3], 'only the newest answer is drawn');
+console.log('overview refresh tests passed');

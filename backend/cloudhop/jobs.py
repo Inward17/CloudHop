@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from . import db, oplog
 from .store import random_token
 from .timeutil import now_ms
-from .web import CLOUDS, DAY, REPORT_DAYS, RESERVE_MS, check_site, env, log, project_access
+from .web import CLOUDS, DAY, REPORT_DAYS, RESERVE_MS, check_site, env, forget_runs, log, project_access
 
 DAILY_REPORT_HOUR = 6
 REPORT_WAIT_MS = 2 * 3600 * 1000  # How long a daily refresh may take before it is asked for again.
@@ -50,6 +50,8 @@ async def daily_report(row, when):
     except Exception:
         db.run("UPDATE runs SET status = 'failed' WHERE id = ?", request_id)
         raise
+    finally:
+        forget_runs(row)
 
 
 # How many uptime checks and daily report requests the background job runs at once, so thousands of projects do not
