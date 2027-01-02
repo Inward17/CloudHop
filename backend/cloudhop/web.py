@@ -166,6 +166,7 @@ REPO_INFO_SECONDS = 300  # Only a rename changes it.
 STALE_SECONDS = 300  # How long an expired answer may still be shown while a new one is fetched.
 _answers = {}  # (what, account id, repo) -> (when it expires, answer)
 _renewing = {}  # The same keys -> the task that is fetching a new answer
+_forgotten = 0  # Goes up each time a run list is forgotten.
 
 
 async def remembered(what, seconds, row, ask):
@@ -180,7 +181,11 @@ async def remembered(what, seconds, row, ask):
         if now >= kept[0] and key not in _renewing:
             _renewing[key] = asyncio.create_task(_renew(key, seconds, ask))
         return kept[1]
-    return _keep(key, seconds, await ask())
+    before = _forgotten
+    answer = await ask()
+    if before != _forgotten:  # A run was started meanwhile, and this answer may be from before it.
+        return answer
+    return _keep(key, seconds, answer)
 
 
 async def _renew(key, seconds, ask):
@@ -211,7 +216,10 @@ def _keep(key, seconds, answer):
 
 
 def forget_runs(row):
-    """A run was just started, so the next page view must ask for the list again."""
+    """A run was just started, so the next page view must ask for the list again. Answers on their way are not kept
+    either, whichever repo they are for: one counter is enough, and it only costs those one more question."""
+    global _forgotten
+    _forgotten += 1
     key = ('runs', row['account_id'], row['repo'])
     _answers.pop(key, None)
     task = _renewing.pop(key, None)

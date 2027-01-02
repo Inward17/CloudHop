@@ -1,6 +1,7 @@
 """Where Cloudhop says an app runs, what still bills for it, and what stops an action: the cases that used to go wrong."""
 import asyncio
 import json
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -121,9 +122,39 @@ def test_a_held_run_says_what_holds_it_and_where(shop, status, words):
 def test_a_daily_refresh_waiting_for_a_reviewer_gives_way(shop):
     shop.live()
     cancel = 'POST api.github.com/repos/acme/shop/actions/runs/5/cancel'
-    hosts = shop.host(runs=[workflow_run('waiting', 'cloudhop report aws')], **{cancel: {}})
+    created = 1767225600_000  # When workflow_run() says the run was made.
+
+    def refresh(by, at=created - 1000):
+        db.run('DELETE FROM runs')
+        db.run("INSERT INTO runs (id, project_id, action, cloud, source, requested_by, at, status) VALUES ('daily', ?, 'report', 'aws', '', ?, ?, 'requested')", shop.id, by, at)
+
+    def cancelled(hosts):
+        return any(call['url'].endswith('/runs/5/cancel') for call in hosts.calls)
+
+    def daily():
+        return db.one("SELECT status FROM runs WHERE id = 'daily'")['status']
+    runs = [workflow_run('waiting', 'cloudhop report aws')]
+    refresh('cloudhop')
+    hosts = shop.host(runs=runs, **{cancel: {}})
     assert shop.run('deploy', 'aws').status_code == 202
-    assert any(call['url'].endswith('/runs/5/cancel') for call in hosts.calls)
+    assert cancelled(hosts) and daily() == 'failed', 'so it is asked for again later that day'
+    # An action that is refused leaves it alone: it does not fit, or another was just started.
+    refresh('cloudhop')
+    hosts = shop.host(runs=runs, **{cancel: {}})
+    assert shop.run('deploy', 'gcp').status_code == 409
+    approved_run(shop.id, 'verify', 'aws', at=now_ms())
+    assert shop.run('deploy', 'aws').status_code == 409
+    assert not cancelled(hosts) and daily() == 'requested'
+    # One a person asked for, in Cloudhop or on GitHub, is theirs.
+    for by, at in (('octo', created - 1000), ('cloudhop', created + 3600_000)):
+        refresh(by, at)
+        hosts = shop.host(runs=runs, **{cancel: {}})
+        assert 'waiting for approval' in shop.run('deploy', 'aws').json()['error']
+        assert not cancelled(hosts)
+    # It finished just before it could be cancelled.
+    refresh('cloudhop')
+    shop.host(runs=runs, **{cancel: httpx.Response(409, json={'message': 'Cannot cancel a workflow run that is completed.'})})
+    assert shop.run('deploy', 'aws').status_code == 202 and daily() == 'requested'
 
 
 def test_every_billed_server_is_listed_and_deleting_the_project_asks_first(client, shop):  # noqa: F811
@@ -284,3 +315,40 @@ def test_removing_an_old_server_does_not_talk_about_rolling_back():
     project = {'clouds': {'aws': {}, 'gcp': {}, 'hetzner': {}}, 'active': 'gcp', 'previous': 'aws', 'servers': ['aws', 'gcp', 'hetzner']}
     assert 'rolling back' in proposal_for('destroy aws', project)['warnings'][0]
     assert 'rolling back' not in proposal_for('destroy hetzner', project)['warnings'][0]
+
+
+def test_the_servers_of_an_older_project_are_worked_out_once(shop):
+    shop.live()
+    db.run('UPDATE projects SET servers = NULL WHERE id = ?', shop.id)
+    assert shop.status()['project']['servers'] == ['aws']
+    assert json.loads(db.one('SELECT servers FROM projects')['servers']) == ['aws']
+
+
+def test_a_run_list_from_before_an_action_is_not_kept():
+    row = {'account_id': 'a1', 'repo': REPO}
+
+    async def page_and_action():
+        answer = asyncio.Event()
+
+        async def old():
+            await answer.wait()
+            return ['before']
+
+        async def new():
+            return ['after']
+        page = asyncio.create_task(web.remembered('runs', 14, row, old))
+        await asyncio.sleep(0)
+        web.forget_runs(row)
+        answer.set()
+        await page
+        return await web.remembered('runs', 14, row, new)
+    assert asyncio.run(page_and_action()) == ['after']
+
+
+def test_the_daily_refresh_shows_in_the_run_list_at_once(shop):
+    shop.live()
+    shop.host()
+    key = ('runs', db.one('SELECT account_id FROM projects')['account_id'], REPO)
+    web._answers[key] = (9e15, ['before'])
+    asyncio.run(jobs.daily_report(db.one('SELECT * FROM projects'), datetime.now(timezone.utc)))
+    assert db.one("SELECT 1 AS n FROM runs WHERE action = 'report'") and key not in web._answers
