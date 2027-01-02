@@ -58,3 +58,4 @@ def fresh_github_caches():
     from cloudhop import github, web
     github._manifests.clear()
     web._answers.clear()
+    web._renewing.clear()

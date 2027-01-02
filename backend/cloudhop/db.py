@@ -29,6 +29,10 @@ CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (user_id);
 CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, at INTEGER NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checks (project_id TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL, status INTEGER, ms INTEGER);
 CREATE INDEX IF NOT EXISTS checks_by_project ON checks (project_id, at);
+-- The cleanup every 5 minutes finds old checks by time alone, and would read the whole table without this.
+CREATE INDEX IF NOT EXISTS checks_by_time ON checks (at);
+-- Failed checks are few. The logs find outages from these instead of reading a week of good ones.
+CREATE INDEX IF NOT EXISTS checks_down ON checks (project_id, at) WHERE ok = 0;
 CREATE INDEX IF NOT EXISTS reports_by_project ON reports (project_id, at);
 CREATE INDEX IF NOT EXISTS reports_chain_order ON reports (project_id, id);
 CREATE TABLE IF NOT EXISTS project_secrets (project_id TEXT NOT NULL, name TEXT NOT NULL, value_enc TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (project_id, name));

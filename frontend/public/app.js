@@ -1559,9 +1559,23 @@ async function renderOverview(data) {
   let [head, ...rest] = projectHeader(project, 'overview');
   // What the header shows. It is redrawn only when that changes, such as after a switch.
   const headKey = (item) => JSON.stringify([item.active, item.url, item.move, item.prUrl, Object.keys(item.clouds)]);
+  // The server answered with the last known runs and is fetching new ones: ask again soon, if the page is still open.
+  // One follow-up at a time: the poll, a tab coming back and a started action refresh too, and each can get that answer.
+  let soon;
+  const again = (answer) => {
+    clearTimeout(soon);
+    if (answer.renewing) soon = setTimeout(() => { if (live.isConnected && !document.hidden) refresh(); }, 2000);
+  };
+  // Refreshes can overlap. An answer to an older question never replaces a newer one on screen.
+  let asked = 0;
+  let drawn = 0;
   const refresh = async () => {
+    const mine = ++asked;
     try {
       const fresh = await api(`/projects/${project.id}/status`);
+      if (mine < drawn) return;
+      drawn = mine;
+      again(fresh);
       keepFocus(live, () => live.replaceChildren(...healthCards(fresh)));
       if (headKey(fresh.project) !== headKey(shown)) {
         const [next] = projectHeader(fresh.project, 'overview');
@@ -1575,6 +1589,7 @@ async function renderOverview(data) {
   };
   setPage('projects', head, ...rest, live, askCard(project, () => setTimeout(refresh, 4000)));
   startPoll(refresh);
+  again(data);
 }
 
 /* Project: metrics */

@@ -1,5 +1,6 @@
 """Shared pieces of the API: settings, request helpers, sign-in dependencies and repo access checks."""
 
+import asyncio
 import json
 import logging
 import os
@@ -162,24 +163,53 @@ async def check_still_allowed(account, repo, user_id, cred):
 
 RUNS_SECONDS = 14  # Just under the project page's 15 second poll, so one open page always gets a new list.
 REPO_INFO_SECONDS = 300  # Only a rename changes it.
+STALE_SECONDS = 300  # How long an expired answer may still be shown while a new one is fetched.
 _answers = {}  # (what, account id, repo) -> (when it expires, answer)
+_renewing = {}  # The same keys -> the task that is fetching a new answer
 _forgotten = 0  # Goes up each time a run list is forgotten.
 
 
 async def remembered(what, seconds, row, ask):
     """What the code host last said about a project's repo, for pages that poll: every open tab shares one answer instead
-    of using up the account's hourly limit. Call it after code_access, and never to decide whether an action may start."""
+    of using up the account's hourly limit. An answer that expired a short while ago is returned at once and renewed in
+    the background; `renewing` tells the page to ask again soon. Call it after code_access, and never to decide whether an
+    action may start."""
     key = (what, row['account_id'], row['repo'])
     kept = _answers.get(key)
-    if kept and time.monotonic() < kept[0]:
+    now = time.monotonic()
+    if kept and now < kept[0] + STALE_SECONDS:
+        if now >= kept[0] and key not in _renewing:
+            _renewing[key] = asyncio.create_task(_renew(key, seconds, ask))
         return kept[1]
     before = _forgotten
     answer = await ask()
     if before != _forgotten:  # A run was started meanwhile, and this answer may be from before it.
         return answer
+    return _keep(key, seconds, answer)
+
+
+async def _renew(key, seconds, ask):
+    try:
+        _keep(key, seconds, await ask())
+    except Exception as error:
+        # Forget the old answer, so the next page view asks again itself and shows what is wrong.
+        _answers.pop(key, None)
+        if not isinstance(error, RepoError):
+            log.warning('renewing %s failed', key[0], exc_info=error)
+    finally:
+        if _renewing.get(key) is asyncio.current_task():
+            del _renewing[key]
+
+
+def renewing(row):
+    """Whether a newer answer about this project's repo is on its way."""
+    return any(key[1:] == (row['account_id'], row['repo']) for key in _renewing)
+
+
+def _keep(key, seconds, answer):
     now = time.monotonic()
     if len(_answers) > 10_000:  # Drop expired entries so the cache cannot grow without end.
-        for stale in [item for item, (expires, _answer) in _answers.items() if expires <= now]:
+        for stale in [item for item, (expires, _answer) in _answers.items() if expires + STALE_SECONDS <= now]:
             del _answers[stale]
     _answers[key] = (now + seconds, answer)
     return answer
@@ -190,7 +220,11 @@ def forget_runs(row):
     either, whichever repo they are for: one counter is enough, and it only costs those one more question."""
     global _forgotten
     _forgotten += 1
-    _answers.pop(('runs', row['account_id'], row['repo']), None)
+    key = ('runs', row['account_id'], row['repo'])
+    _answers.pop(key, None)
+    task = _renewing.pop(key, None)
+    if task:
+        task.cancel()  # It may have read the list before the run started.
 
 
 async def code_access(row):

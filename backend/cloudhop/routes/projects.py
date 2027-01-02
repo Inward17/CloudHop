@@ -25,7 +25,7 @@ from ..timeutil import js_round, now_ms
 from .moves import move_summary, platform_accounts, platform_token, set_hosting
 from ..web import (
     ACTIONS, CLOUDS, DAY, HOUR, INSTALL_RESERVE_MS, RANGES, REPORTS_PER_HOUR, REPORT_DAYS, REPO_INFO_SECONDS, RESERVE_MS, RUNS_SECONDS, SSLIP_URL, STATE_EVENTS,
-    Session, check_repo_allowed, check_still_allowed, code_access, env, forget_runs, get_row, install_description, log, parse_credits, project_access, read_json, remembered,
+    Session, check_repo_allowed, check_still_allowed, code_access, env, forget_runs, get_row, install_description, log, parse_credits, project_access, read_json, remembered, renewing,
 )
 
 router = APIRouter()
@@ -333,6 +333,7 @@ async def project_status(project_id: str, session=Session):
         'latestCost': {**report_data(cost['data']), 'at': cost['at'], 'event': 'report'} if cost else None,
         'runs': runs,
         'runsError': runs_error,
+        'renewing': renewing(row),  # The runs shown are the last known ones; a newer list is on its way.
     }
 
 
